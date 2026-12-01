@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Create a buyer account</h1>
+<form method="post" class="form">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <label>Full name <input name="full_name" required maxlength="120" value="{{ form.get('full_name','') }}"></label>
+  <label>Email <input type="email" name="email" required maxlength="254" value="{{ form.get('email','') }}"></label>
+  <label>Phone <input name="phone" required maxlength="20" value="{{ form.get('phone','') }}" placeholder="+961 70 123456"></label>
+  <label>Password <input type="password" name="password" required minlength="10" maxlength="128" autocomplete="new-password"></label>
+  <p class="muted">At least 10 characters, with letters and digits.</p>
+  <button type="submit">Register</button>
+</form>
+{% endblock %}

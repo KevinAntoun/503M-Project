@@ -1,0 +1,105 @@
+# =============================================================================
+# Access control configuration (RBAC matrix + ABAC policy assignment)
+#
+# This file is loaded by app/security/policy.py. You can change who may do what
+# here WITHOUT changing application code. The app validates this file at
+# start-up and refuses to start if it is malformed (fail closed).
+#
+#   OK = allowed by role
+#   X  = denied by role (ABAC is never evaluated)
+#   C  = allowed by role only if every ABAC policy listed under `abac` permits
+#
+# "anonymous" = a visitor who is not logged in.
+# A user with several roles (Buyer + Seller) gets the BEST value of their roles
+# (OK > C > X). Deny-overrides still applies inside ABAC and guard policies.
+# =============================================================================
+
+roles: [anonymous, buyer, seller, finance, admin]
+
+matrix:
+  # --- Public (visitors may only browse/search Published products, register, log in)
+  catalog.browse:            {anonymous: OK, buyer: OK, seller: OK, finance: OK, admin: OK}
+  docs.view:                 {anonymous: OK, buyer: OK, seller: OK, finance: OK, admin: OK}
+  static.asset:              {anonymous: OK, buyer: OK, seller: OK, finance: OK, admin: OK}
+  auth.register:             {anonymous: OK, buyer: X,  seller: X,  finance: X,  admin: X}
+  auth.login:                {anonymous: OK, buyer: OK, seller: OK, finance: OK, admin: OK}
+
+  # --- Login / update own password  (matrix row: OK for every role)
+  auth.logout:               {anonymous: X,  buyer: OK, seller: OK, finance: OK, admin: OK}
+  account.view_self:         {anonymous: X,  buyer: OK, seller: OK, finance: OK, admin: OK}
+  account.change_password:   {anonymous: X,  buyer: OK, seller: OK, finance: OK, admin: OK}
+  admin.change_credentials:  {anonymous: X,  buyer: X,  seller: X,  finance: X,  admin: OK}
+
+  # --- Self-register as Buyer, then apply as Seller
+  seller.apply:              {anonymous: X,  buyer: OK, seller: OK, finance: X,  admin: X}
+
+  # --- Check out and pay  (Buyer: C)
+  checkout.view:             {anonymous: X,  buyer: OK, seller: X,  finance: X,  admin: X}
+  checkout.quote:            {anonymous: X,  buyer: C,  seller: X,  finance: X,  admin: X}
+  checkout.pay:              {anonymous: X,  buyer: C,  seller: X,  finance: X,  admin: X}
+
+  # --- View or confirm delivery of own orders  (Buyer: C)
+  order.list_own:            {anonymous: X,  buyer: C,  seller: X,  finance: X,  admin: X}
+  order.view:                {anonymous: X,  buyer: C,  seller: X,  finance: X,  admin: X}
+  order.confirm_delivery:    {anonymous: X,  buyer: C,  seller: X,  finance: X,  admin: X}
+
+  # --- Manage own products  (Seller: C)
+  product.list_own:          {anonymous: X,  buyer: X,  seller: C,  finance: X,  admin: X}
+  product.create:            {anonymous: X,  buyer: X,  seller: C,  finance: X,  admin: X}
+  product.update:            {anonymous: X,  buyer: X,  seller: C,  finance: X,  admin: X}
+  product.publish:           {anonymous: X,  buyer: X,  seller: C,  finance: X,  admin: X}
+  product.unpublish:         {anonymous: X,  buyer: X,  seller: C,  finance: X,  admin: X}
+
+  # --- View orders for own products / mark shipped  (Seller: C)
+  seller_order.list:         {anonymous: X,  buyer: X,  seller: C,  finance: X,  admin: X}
+  seller_order.ship:         {anonymous: X,  buyer: X,  seller: C,  finance: X,  admin: X}
+
+  # --- Finance Officer
+  coupon.create:             {anonymous: X,  buyer: X,  seller: X,  finance: OK, admin: X}
+  coupon.list:               {anonymous: X,  buyer: X,  seller: X,  finance: OK, admin: X}
+  payment.list:              {anonymous: X,  buyer: X,  seller: X,  finance: OK, admin: X}
+
+  # --- Admin
+  admin.list_users:          {anonymous: X,  buyer: X,  seller: X,  finance: X,  admin: OK}
+  seller.verify:             {anonymous: X,  buyer: X,  seller: X,  finance: X,  admin: OK}
+  account.suspend:           {anonymous: X,  buyer: X,  seller: X,  finance: X,  admin: OK}
+  account.reactivate:        {anonymous: X,  buyer: X,  seller: X,  finance: X,  admin: OK}
+
+# ABAC policies evaluated for actions marked C. Every listed policy must PERMIT.
+# `owner` tells P1 which owner attribute of the resource to compare with the user.
+abac:
+  checkout.quote:          {policies: [P3]}
+  checkout.pay:            {policies: [P3]}
+  order.list_own:          {policies: [P1], owner: buyer}
+  order.view:              {policies: [P1], owner: buyer}
+  order.confirm_delivery:  {policies: [P1, P4], owner: buyer}
+  product.list_own:        {policies: [P1], owner: seller}
+  product.create:          {policies: [P2]}
+  product.update:          {policies: [P1], owner: seller}
+  product.publish:         {policies: [P1, P2], owner: seller}
+  product.unpublish:       {policies: [P1], owner: seller}
+  seller_order.list:       {policies: [P1], owner: seller}
+  seller_order.ship:       {policies: [P1, P4], owner: seller}
+
+# Guard policies run even when the role says OK (deny-overrides).
+guards:
+  account.suspend:     [SOD1]
+  account.reactivate:  [SOD1]
+
+# Until the default admin changes email + password, only these actions work.
+first_login_allowed:
+  - admin.change_credentials
+  - auth.logout
+  - auth.login
+  - account.view_self
+  - docs.view
+  - static.asset
+
+# Order state machine. No other transitions exist. P4 uses this table.
+state_machine:
+  initial: Checkout
+  transitions:
+    - {from: Checkout, to: Paid,      trigger: gateway.approved}
+    - {from: Checkout, to: Failed,    trigger: gateway.declined}
+    - {from: Paid,     to: Shipped,   trigger: seller_order.ship}
+    - {from: Shipped,  to: Delivered, trigger: order.confirm_delivery}

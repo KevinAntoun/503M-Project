@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Order {{ order.public_id[:8] }}</h1>
+<p>Status: <span class="badge {{ order.status|lower }}">{{ order.status }}</span></p>
+{% if order.failure_reason %}<p class="muted">Reason: {{ order.failure_reason }}</p>{% endif %}
+<table class="table">
+  <thead><tr><th>Product</th><th>Qty</th><th>Unit</th><th>Line total</th></tr></thead>
+  <tbody>
+  {% for i in order.items %}
+    <tr><td>{{ i.product_name }}</td><td>{{ i.quantity }}</td><td>{{ i.unit_price_cents|money }}</td><td>{{ i.line_total_cents|money }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+<p>Subtotal: {{ order.subtotal_cents|money }}<br>
+   Discount{% if order.coupon %} ({{ order.coupon.code }}){% endif %}: -{{ order.discount_cents|money }}<br>
+   <strong>Total: {{ order.total_cents|money }} {{ order.currency }}</strong></p>
+<p>Ship to: {{ order.shipping_address }}</p>
+{% if order.tracking_number %}<p>Tracking: {{ order.tracking_number }}</p>{% endif %}
+{% if order.status == 'Shipped' %}
+<form method="post" action="{{ url_for('web.confirm_delivery', public_id=order.public_id) }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <button type="submit">Confirm delivery</button>
+</form>
+{% endif %}
+{% if request.args.get('clear_cart') %}<span id="clear-cart"></span>{% endif %}
+{% endblock %}

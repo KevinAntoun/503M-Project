@@ -1,0 +1,58 @@
+import os
+from datetime import timedelta
+
+
+def _read_secret(name: str, default: str | None = None) -> str:
+    """Secrets come from NAME_FILE (docker secret volume) or NAME env var."""
+    path = os.environ.get(f"{name}_FILE")
+    if path and os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().strip()
+    value = os.environ.get(name, default)
+    if value is None:
+        raise RuntimeError(f"Missing secret {name}")
+    return value
+
+
+class Config:
+    def __init__(self):
+        self.SECRET_KEY = _read_secret("MARKETPLACE_SECRET_KEY")
+        self.SQLALCHEMY_DATABASE_URI = os.environ.get("DATABASE_URL", "sqlite:////data/marketplace.db")
+        self.SQLALCHEMY_TRACK_MODIFICATIONS = False
+
+        # Payment gateway
+        self.GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://gateway:6000")
+        self.GATEWAY_MERCHANT_ID = os.environ.get("GATEWAY_MERCHANT_ID", "marketplace-001")
+        self.GATEWAY_REQUEST_SECRET = _read_secret("GATEWAY_REQUEST_SECRET").encode()
+        self.GATEWAY_RESPONSE_SECRET = _read_secret("GATEWAY_RESPONSE_SECRET").encode()
+        self.GATEWAY_TRANSPORT = None  # tests inject an in-process transport
+
+        # Sessions / cookies
+        self.SESSION_COOKIE_HTTPONLY = True
+        self.SESSION_COOKIE_SAMESITE = "Lax"
+        # Set COOKIE_SECURE=1 when served over HTTPS (production).
+        self.SESSION_COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0") == "1"
+        self.REMEMBER_COOKIE_HTTPONLY = True
+        self.PERMANENT_SESSION_LIFETIME = timedelta(hours=2)
+        self.API_TOKEN_LIFETIME = timedelta(hours=2)
+
+        # CSRF (Flask-WTF)
+        self.WTF_CSRF_TIME_LIMIT = 3600
+
+        # Rate limiting (Flask-Limiter)
+        self.RATELIMIT_STORAGE_URI = os.environ.get("RATELIMIT_STORAGE_URI", "memory://")
+        self.RATELIMIT_ENABLED = True
+        # Login limits count FAILED attempts only, so many legitimate users
+        # behind one IP (a classroom, the evaluators) are not blocked.
+        self.RATE_LIMIT_LOGIN_IP = "20 per minute;100 per hour"
+        self.RATE_LIMIT_LOGIN_EMAIL = "5 per minute;20 per hour"
+        self.RATE_LIMIT_COUPON = "10 per minute;50 per hour"
+        self.RATE_LIMIT_CHECKOUT = "20 per minute"
+        self.RATE_LIMIT_REGISTER = "10 per minute;50 per hour"
+
+        # Account lockout after repeated failures (on top of rate limiting)
+        self.LOCKOUT_THRESHOLD = 5
+        self.LOCKOUT_MINUTES = 5
+
+        self.LOG_DIR = os.environ.get("LOG_DIR", "/data/logs")
+        self.MAX_CONTENT_LENGTH = 64 * 1024  # 64 KB is plenty for any request here

@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}{{ product.name }}{% endblock %}
+{% block content %}
+<h1>{{ product.name }}</h1>
+<p class="muted">Sold by {{ product.seller.seller_profile.store_name if product.seller.seller_profile else '' }}</p>
+<p>{{ product.description }}</p>
+<p class="price">{{ product.price_cents|money }}</p>
+<p>{{ product.stock }} in stock</p>
+{% if current_user.is_authenticated and current_user.has_role('buyer') and product.stock > 0 %}
+<div class="add-to-cart">
+  <label>Quantity <input type="number" id="qty" min="1" max="{{ product.stock }}" value="1"></label>
+  <button type="button" id="add-btn"
+          data-id="{{ product.id }}" data-name="{{ product.name }}"
+          data-price="{{ product.price_cents }}" data-seller="{{ product.seller_id }}">Add to cart</button>
+  <span id="add-msg" class="muted"></span>
+</div>
+{% elif not current_user.is_authenticated %}
+<p><a href="{{ url_for('web.login', next=request.path) }}">Log in</a> to buy.</p>
+{% endif %}
+{% endblock %}

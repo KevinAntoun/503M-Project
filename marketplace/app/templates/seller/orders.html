@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Orders for my products</h1>
+<table class="table">
+  <thead><tr><th>Order</th><th>Items</th><th>Total</th><th>Ship to</th><th>Status</th><th></th></tr></thead>
+  <tbody>
+  {% for o in orders %}
+    <tr><td>{{ o.public_id[:8] }}</td>
+      <td>{% for i in o.items %}{{ i.quantity }} x {{ i.product_name }}<br>{% endfor %}</td>
+      <td>{{ o.total_cents|money }}</td><td>{{ o.shipping_address }}</td>
+      <td><span class="badge {{ o.status|lower }}">{{ o.status }}</span>{% if o.tracking_number %}<br>{{ o.tracking_number }}{% endif %}</td>
+      <td>{% if o.status == 'Paid' %}
+        <form method="post" action="{{ url_for('web.seller_order_ship', public_id=o.public_id) }}" class="inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <input name="tracking_number" placeholder="Tracking number" required maxlength="40">
+          <button type="submit">Mark shipped</button>
+        </form>{% endif %}</td></tr>
+  {% else %}<tr><td colspan="6">No orders yet.</td></tr>{% endfor %}
+  </tbody>
+</table>
+{% endblock %}

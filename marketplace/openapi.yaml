@@ -1,0 +1,770 @@
+openapi: 3.0.3
+info:
+  title: Multi-Vendor Marketplace API
+  version: "1.0.0"
+  description: |
+    EECE 503M Software Security project.
+
+    **Two ways to authenticate**
+    * **JSON API (`/api/...`)** - log in with `POST /api/auth/login`, copy the `token`, click
+      **Authorize** and paste it. The API only accepts `Authorization: Bearer <token>`;
+      session cookies are ignored there (so the API cannot be attacked with CSRF).
+    * **Web interface (Buyer / Seller)** - HTML forms with a session cookie. Every POST form needs the
+      `csrf_token` field from the page. These endpoints are listed under the *Web* tags so that every
+      endpoint is documented; use the browser (or Burp) to call them.
+
+    Every endpoint is checked by the central policy module (RBAC matrix + ABAC policies P1-P4).
+    Money values are strings with 2 decimals (e.g. "12.50"); the server stores integer cents.
+
+    The Payment Gateway Simulator is a separate internal service, documented at the end
+    (tag *Gateway (internal)*). It is not reachable from outside the Docker network.
+servers:
+  - url: /
+tags:
+  - name: Auth (API)
+  - name: Catalog (public)
+  - name: Finance Officer (API)
+  - name: Admin (API)
+  - name: Web - public
+  - name: Web - account
+  - name: Web - buyer
+  - name: Web - seller
+  - name: Docs
+  - name: Gateway (internal)
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: session
+  schemas:
+    Error:
+      type: object
+      properties:
+        error: {type: string}
+    User:
+      type: object
+      properties:
+        id: {type: integer}
+        full_name: {type: string}
+        email: {type: string}
+        phone: {type: string}
+        roles: {type: array, items: {type: string, enum: [buyer, seller, finance, admin]}}
+        status: {type: string, enum: [active, suspended]}
+        seller:
+          nullable: true
+          type: object
+          properties:
+            store_name: {type: string}
+            verification: {type: string, enum: [Unverified, Verified]}
+        must_change_credentials: {type: boolean}
+    Product:
+      type: object
+      properties:
+        id: {type: integer}
+        name: {type: string}
+        description: {type: string}
+        price_cents: {type: integer, example: 1250}
+        price: {type: string, example: "12.50"}
+        stock: {type: integer}
+        seller_id: {type: integer}
+        store_name: {type: string}
+    Coupon:
+      type: object
+      properties:
+        id: {type: integer}
+        code: {type: string, example: WELCOME10}
+        type: {type: string, enum: [percentage, fixed]}
+        value: {type: string, example: "10"}
+        valid_from: {type: string, format: date-time}
+        valid_until: {type: string, format: date-time}
+        max_uses: {type: integer}
+        used_count: {type: integer}
+    CouponCreate:
+      type: object
+      required: [code, type, value, valid_from, valid_until, max_uses]
+      properties:
+        code: {type: string, pattern: "^[A-Z0-9_-]{3,32}$", example: SPRING15}
+        type: {type: string, enum: [percentage, fixed]}
+        value:
+          type: string
+          description: "percentage: 0.01-100 (e.g. \"15\" or \"12.5\"); fixed: USD amount with max 2 decimals (e.g. \"5.00\")"
+          example: "15"
+        valid_from: {type: string, format: date-time, example: "2026-12-01T00:00:00"}
+        valid_until: {type: string, format: date-time, example: "2027-01-01T00:00:00"}
+        max_uses: {type: integer, minimum: 1, maximum: 1000000, example: 100}
+    Payment:
+      type: object
+      properties:
+        id: {type: integer}
+        order_id: {type: string, format: uuid}
+        charge_id: {type: string, nullable: true}
+        status: {type: string, enum: [Approved, Declined, Rejected]}
+        amount: {type: string}
+        currency: {type: string, example: USD}
+        signature_valid: {type: boolean}
+        detail: {type: string}
+        created_at: {type: string, format: date-time}
+    Quote:
+      type: object
+      properties:
+        lines:
+          type: array
+          items:
+            type: object
+            properties:
+              product_id: {type: integer}
+              name: {type: string}
+              quantity: {type: integer}
+              unit_price: {type: string}
+              line_total: {type: string}
+        subtotal: {type: string}
+        discount: {type: string}
+        total: {type: string}
+        coupon: {type: string, nullable: true}
+        currency: {type: string}
+    TokenResponse:
+      type: object
+      properties:
+        token: {type: string}
+        token_type: {type: string, example: Bearer}
+        expires_at: {type: string, format: date-time}
+        must_change_credentials: {type: boolean}
+        roles: {type: array, items: {type: string}}
+    CheckoutForm:
+      type: object
+      required: [csrf_token, product_id, quantity, shipping_address, card_label, idempotency_key]
+      description: |
+        Only these fields are used. Any price/total/discount/status field sent by the client is
+        ignored and logged as a tampering attempt. Prices, discount and total are calculated on
+        the server from the database.
+      properties:
+        csrf_token: {type: string}
+        product_id: {type: array, items: {type: integer}, description: "repeat the field once per product"}
+        quantity: {type: array, items: {type: integer, minimum: 1}, description: "same order as product_id; positive integer <= stock"}
+        shipping_address: {type: string, minLength: 5, maxLength: 300}
+        coupon_code: {type: string, description: optional}
+        card_label: {type: string, enum: [TEST-APPROVE, TEST-DECLINE]}
+        idempotency_key: {type: string, format: uuid, description: "generated by the checkout page; resubmitting with the same key never charges twice"}
+  responses:
+    Unauthorized:
+      description: Not logged in (web routes redirect to /login instead)
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    Forbidden:
+      description: Denied by the policy module (RBAC or an ABAC policy). The decision and policy are logged.
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    BadRequest:
+      description: Invalid input
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    TooMany:
+      description: Rate limit exceeded or account temporarily locked
+      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
+    Redirect:
+      description: Redirect (HTML flow). Errors are shown as a flash message on the next page.
+    Html:
+      description: HTML page
+      content: {text/html: {schema: {type: string}}}
+
+paths:
+  # ---------------------------------------------------------------- Auth API
+  /api/auth/register:
+    post:
+      tags: [Auth (API)]
+      summary: Register as a Buyer (visitors only)
+      description: Always creates a Buyer. Any extra field such as `roles` is ignored.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [full_name, email, phone, password]
+              properties:
+                full_name: {type: string, example: Sara Salameh}
+                email: {type: string, format: email, example: sara@marketplace.lb}
+                phone: {type: string, example: "+961 70 123456"}
+                password: {type: string, minLength: 10, example: "My-Strong-Pass-1"}
+      responses:
+        "201": {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/User'}}}}
+        "400": {$ref: '#/components/responses/BadRequest'}
+  /api/auth/login:
+    post:
+      tags: [Auth (API)]
+      summary: Log in and get a Bearer token (rate-limited)
+      description: Failed attempts are limited to 5/minute per email and 20/minute per IP. 5 failed attempts lock the account for 5 minutes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: {type: string, example: finance1@marketplace.lb}
+                password: {type: string, example: Finance1-Pass-2026}
+      responses:
+        "200": {description: Logged in, content: {application/json: {schema: {$ref: '#/components/schemas/TokenResponse'}}}}
+        "401": {$ref: '#/components/responses/Unauthorized'}
+        "403": {description: Account suspended}
+        "429": {$ref: '#/components/responses/TooMany'}
+  /api/auth/logout:
+    post:
+      tags: [Auth (API)]
+      summary: Revoke the current token
+      security: [{bearerAuth: []}]
+      responses:
+        "200": {description: Logged out}
+        "401": {$ref: '#/components/responses/Unauthorized'}
+  /api/auth/password:
+    post:
+      tags: [Auth (API)]
+      summary: Change own password (any role)
+      description: Revokes every session and token of the user, then returns a new token.
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, new_password]
+              properties:
+                current_password: {type: string}
+                new_password: {type: string, minLength: 10}
+      responses:
+        "200": {description: Changed, content: {application/json: {schema: {$ref: '#/components/schemas/TokenResponse'}}}}
+        "400": {$ref: '#/components/responses/BadRequest'}
+        "401": {$ref: '#/components/responses/Unauthorized'}
+  /api/me:
+    get:
+      tags: [Auth (API)]
+      summary: Current user
+      security: [{bearerAuth: []}]
+      responses:
+        "200": {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/User'}}}}
+        "401": {$ref: '#/components/responses/Unauthorized'}
+  /api/admin/credentials:
+    post:
+      tags: [Admin (API)]
+      summary: First login - default admin must change email AND password
+      description: |
+        Until this succeeds, the default admin is denied every other action (policy SYS-FIRST-LOGIN).
+        Returns a new token; the old one stops working.
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, new_email, new_password]
+              properties:
+                current_password: {type: string, example: Admin-Default-2026}
+                new_email: {type: string, example: sara.admin@marketplace.lb}
+                new_password: {type: string, example: "New-Admin-Pass-2026"}
+      responses:
+        "200": {description: Changed, content: {application/json: {schema: {$ref: '#/components/schemas/TokenResponse'}}}}
+        "400": {$ref: '#/components/responses/BadRequest'}
+        "403": {$ref: '#/components/responses/Forbidden'}
+
+  # ---------------------------------------------------------------- Catalog
+  /api/products:
+    get:
+      tags: [Catalog (public)]
+      summary: Browse / search Published products (no login needed)
+      parameters:
+        - {name: q, in: query, schema: {type: string, maxLength: 80}}
+      responses:
+        "200": {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Product'}}}}}
+  /api/products/{product_id}:
+    get:
+      tags: [Catalog (public)]
+      summary: One Published product (Drafts return 404)
+      parameters:
+        - {name: product_id, in: path, required: true, schema: {type: integer}}
+      responses:
+        "200": {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Product'}}}}
+        "404": {description: Not found or Draft}
+
+  # ---------------------------------------------------------------- Finance
+  /api/finance/coupons:
+    get:
+      tags: [Finance Officer (API)]
+      summary: List coupons
+      security: [{bearerAuth: []}]
+      responses:
+        "200": {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Coupon'}}}}}
+        "401": {$ref: '#/components/responses/Unauthorized'}
+        "403": {$ref: '#/components/responses/Forbidden'}
+    post:
+      tags: [Finance Officer (API)]
+      summary: Create a platform coupon
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: '#/components/schemas/CouponCreate'}}}
+      responses:
+        "201": {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Coupon'}}}}
+        "400": {$ref: '#/components/responses/BadRequest'}
+        "403": {$ref: '#/components/responses/Forbidden'}
+        "409": {description: Code already exists}
+  /api/finance/payments:
+    get:
+      tags: [Finance Officer (API)]
+      summary: View all payments (approved, declined and rejected)
+      security: [{bearerAuth: []}]
+      responses:
+        "200": {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Payment'}}}}}
+        "403": {$ref: '#/components/responses/Forbidden'}
+
+  # ---------------------------------------------------------------- Admin
+  /api/admin/users:
+    get:
+      tags: [Admin (API)]
+      summary: List accounts (to find IDs for verify / suspend)
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: seller_status, in: query, schema: {type: string, enum: [Unverified, Verified]}}
+      responses:
+        "200": {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/User'}}}}}
+        "403": {$ref: '#/components/responses/Forbidden'}
+  /api/admin/sellers/{user_id}/verify:
+    post:
+      tags: [Admin (API)]
+      summary: Verify a seller
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: user_id, in: path, required: true, schema: {type: integer}}
+      responses:
+        "200": {description: Verified, content: {application/json: {schema: {$ref: '#/components/schemas/User'}}}}
+        "403": {$ref: '#/components/responses/Forbidden'}
+        "404": {description: Not a seller}
+        "409": {description: Already verified}
+  /api/admin/users/{user_id}/suspend:
+    post:
+      tags: [Admin (API)]
+      summary: Suspend an account (its sessions and tokens die immediately)
+      description: An admin cannot suspend their own account (policy SOD1).
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: user_id, in: path, required: true, schema: {type: integer}}
+      responses:
+        "200": {description: Suspended, content: {application/json: {schema: {$ref: '#/components/schemas/User'}}}}
+        "403": {$ref: '#/components/responses/Forbidden'}
+        "409": {description: Already suspended}
+  /api/admin/users/{user_id}/reactivate:
+    post:
+      tags: [Admin (API)]
+      summary: Reactivate an account
+      security: [{bearerAuth: []}]
+      parameters:
+        - {name: user_id, in: path, required: true, schema: {type: integer}}
+      responses:
+        "200": {description: Reactivated, content: {application/json: {schema: {$ref: '#/components/schemas/User'}}}}
+        "403": {$ref: '#/components/responses/Forbidden'}
+        "409": {description: Already active}
+
+  # ---------------------------------------------------------------- Docs
+  /api/openapi.yaml:
+    get:
+      tags: [Docs]
+      summary: This OpenAPI document
+      responses:
+        "200": {description: YAML}
+  /api/docs:
+    get:
+      tags: [Docs]
+      summary: Swagger UI
+      responses:
+        "200": {$ref: '#/components/responses/Html'}
+  /api/docs/{filename}:
+    get:
+      tags: [Docs]
+      summary: Swagger UI static files (allow-listed names only)
+      parameters:
+        - {name: filename, in: path, required: true, schema: {type: string}}
+      responses:
+        "200": {description: File}
+        "404": {description: Not in the allow-list}
+
+  # ---------------------------------------------------------------- Web public
+  /:
+    get:
+      tags: [Web - public]
+      summary: Catalog page - browse / search Published products
+      parameters:
+        - {name: q, in: query, schema: {type: string}}
+      responses:
+        "200": {$ref: '#/components/responses/Html'}
+  /products/{product_id}:
+    get:
+      tags: [Web - public]
+      summary: Product page (Published only)
+      parameters:
+        - {name: product_id, in: path, required: true, schema: {type: integer}}
+      responses:
+        "200": {$ref: '#/components/responses/Html'}
+        "404": {description: Not found or Draft}
+  /register:
+    get:
+      tags: [Web - public]
+      summary: Registration form
+      responses:
+        "200": {$ref: '#/components/responses/Html'}
+    post:
+      tags: [Web - public]
+      summary: Register as Buyer
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [csrf_token, full_name, email, phone, password]
+              properties:
+                csrf_token: {type: string}
+                full_name: {type: string}
+                email: {type: string}
+                phone: {type: string}
+                password: {type: string}
+      responses:
+        "302": {$ref: '#/components/responses/Redirect'}
+        "400": {$ref: '#/components/responses/Html'}
+        "403": {description: Already logged in}
+  /login:
+    get:
+      tags: [Web - public]
+      summary: Login form
+      responses:
+        "200": {$ref: '#/components/responses/Html'}
+    post:
+      tags: [Web - public]
+      summary: Log in (session cookie, rate-limited)
+      parameters:
+        - {name: next, in: query, schema: {type: string}, description: "local path only (open redirects are blocked)"}
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [csrf_token, email, password]
+              properties:
+                csrf_token: {type: string}
+                email: {type: string}
+                password: {type: string}
+      responses:
+        "302": {$ref: '#/components/responses/Redirect'}
+        "401": {$ref: '#/components/responses/Html'}
+        "429": {$ref: '#/components/responses/TooMany'}
+  /logout:
+    post:
+      tags: [Web - account]
+      summary: Log out
+      security: [{sessionCookie: []}]
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema: {type: object, properties: {csrf_token: {type: string}}}
+      responses:
+        "302": {$ref: '#/components/responses/Redirect'}
+  /account/password:
+    get:
+      tags: [Web - account]
+      summary: Change password form
+      security: [{sessionCookie: []}]
+      responses:
+        "200": {$ref: '#/components/responses/Html'}
+    post:
+      tags: [Web - account]
+      summary: Change own password (logs out other sessions)
+      security: [{sessionCookie: []}]
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                csrf_token: {type: string}
+                current_password: {type: string}
+                new_password: {type: string}
+      responses:
+        "302": {$ref: '#/components/responses/Redirect'}
+        "400": {$ref: '#/components/responses/Html'}
+  /account/become-seller:
+    get:
+      tags: [Web - account]
+      summary: Seller application form
+      security: [{sessionCookie: []}]
+      responses:
+        "200": {$ref: '#/components/responses/Html'}
+    post:
+      tags: [Web - account]
+      summary: Apply as seller (stays Unverified until an admin verifies)
+      security: [{sessionCookie: []}]
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                csrf_token: {type: string}
+                store_name: {type: string}
+      responses:
+        "302": {$ref: '#/components/responses/Redirect'}
+        "403": {$ref: '#/components/responses/Forbidden'}
+
+  # ---------------------------------------------------------------- Web buyer
+  /checkout:
+    get:
+      tags: [Web - buyer]
+      summary: Cart and checkout page (creates a fresh idempotency key)
+      security: [{sessionCookie: []}]
+      responses:
+        "200": {$ref: '#/components/responses/Html'}
+    post:
+      tags: [Web - buyer]
+      summary: Check out and pay (P3, rate-limited)
+      description: |
+        Server calculates the total, reserves stock and coupon in one transaction, charges the gateway,
+        verifies the signed answer, then creates the order as **Paid** or **Failed**.
+      security: [{sessionCookie: []}]
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema: {$ref: '#/components/schemas/CheckoutForm'}
+      responses:
+        "302": {description: "Redirect to /orders/{id} (Paid or Failed) or back to /checkout with an error"}
+        "403": {$ref: '#/components/responses/Forbidden'}
+        "429": {$ref: '#/components/responses/TooMany'}
+  /checkout/quote:
+    post:
+      tags: [Web - buyer]
+      summary: Check a coupon and see the server-calculated total (rate-limited)
+      security: [{sessionCookie: []}]
+      parameters:
+        - {name: X-CSRFToken, in: header, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                product_id: {type: array, items: {type: integer}}
+                quantity: {type: array, items: {type: integer}}
+                coupon_code: {type: string}
+      responses:
+        "200": {description: Quote, content: {application/json: {schema: {$ref: '#/components/schemas/Quote'}}}}
+        "400": {$ref: '#/components/responses/BadRequest'}
+        "403": {$ref: '#/components/responses/Forbidden'}
+        "429": {$ref: '#/components/responses/TooMany'}
+  /orders:
+    get:
+      tags: [Web - buyer]
+      summary: My orders (P1 - only own)
+      security: [{sessionCookie: []}]
+      responses:
+        "200": {$ref: '#/components/responses/Html'}
+  /orders/{public_id}:
+    get:
+      tags: [Web - buyer]
+      summary: One of my orders (P1)
+      security: [{sessionCookie: []}]
+      parameters:
+        - {name: public_id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "200": {$ref: '#/components/responses/Html'}
+        "403": {$ref: '#/components/responses/Forbidden'}
+        "404": {description: Not found}
+  /orders/{public_id}/confirm-delivery:
+    post:
+      tags: [Web - buyer]
+      summary: Confirm delivery - Shipped -> Delivered (P1 + P4)
+      security: [{sessionCookie: []}]
+      parameters:
+        - {name: public_id, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema: {type: object, properties: {csrf_token: {type: string}}}
+      responses:
+        "302": {$ref: '#/components/responses/Redirect'}
+        "403": {$ref: '#/components/responses/Forbidden'}
+
+  # ---------------------------------------------------------------- Web seller
+  /seller/products:
+    get:
+      tags: [Web - seller]
+      summary: My products (P1)
+      security: [{sessionCookie: []}]
+      responses:
+        "200": {$ref: '#/components/responses/Html'}
+        "403": {$ref: '#/components/responses/Forbidden'}
+  /seller/products/new:
+    get:
+      tags: [Web - seller]
+      summary: New product form
+      security: [{sessionCookie: []}]
+      responses:
+        "200": {$ref: '#/components/responses/Html'}
+    post:
+      tags: [Web - seller]
+      summary: Create a product (P2 - only Verified sellers may create it as Published)
+      security: [{sessionCookie: []}]
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [csrf_token, name, price, stock]
+              properties:
+                csrf_token: {type: string}
+                name: {type: string}
+                description: {type: string}
+                price: {type: string, example: "19.99", description: "positive, max 2 decimals"}
+                stock: {type: integer, minimum: 0, maximum: 100000}
+                status: {type: string, enum: [Draft, Published]}
+      responses:
+        "302": {$ref: '#/components/responses/Redirect'}
+        "400": {$ref: '#/components/responses/Html'}
+        "403": {$ref: '#/components/responses/Forbidden'}
+  /seller/products/{product_id}/edit:
+    get:
+      tags: [Web - seller]
+      summary: Edit form (P1)
+      security: [{sessionCookie: []}]
+      parameters:
+        - {name: product_id, in: path, required: true, schema: {type: integer}}
+      responses:
+        "200": {$ref: '#/components/responses/Html'}
+        "403": {$ref: '#/components/responses/Forbidden'}
+    post:
+      tags: [Web - seller]
+      summary: Update name, description, price, stock (P1)
+      security: [{sessionCookie: []}]
+      parameters:
+        - {name: product_id, in: path, required: true, schema: {type: integer}}
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                csrf_token: {type: string}
+                name: {type: string}
+                description: {type: string}
+                price: {type: string}
+                stock: {type: integer}
+      responses:
+        "302": {$ref: '#/components/responses/Redirect'}
+        "403": {$ref: '#/components/responses/Forbidden'}
+  /seller/products/{product_id}/publish:
+    post:
+      tags: [Web - seller]
+      summary: Publish (P1 + P2)
+      security: [{sessionCookie: []}]
+      parameters:
+        - {name: product_id, in: path, required: true, schema: {type: integer}}
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema: {type: object, properties: {csrf_token: {type: string}}}
+      responses:
+        "302": {$ref: '#/components/responses/Redirect'}
+        "403": {$ref: '#/components/responses/Forbidden'}
+  /seller/products/{product_id}/unpublish:
+    post:
+      tags: [Web - seller]
+      summary: Move back to Draft (P1)
+      security: [{sessionCookie: []}]
+      parameters:
+        - {name: product_id, in: path, required: true, schema: {type: integer}}
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema: {type: object, properties: {csrf_token: {type: string}}}
+      responses:
+        "302": {$ref: '#/components/responses/Redirect'}
+        "403": {$ref: '#/components/responses/Forbidden'}
+  /seller/orders:
+    get:
+      tags: [Web - seller]
+      summary: Orders for my products (P1)
+      security: [{sessionCookie: []}]
+      responses:
+        "200": {$ref: '#/components/responses/Html'}
+  /seller/orders/{public_id}/ship:
+    post:
+      tags: [Web - seller]
+      summary: Mark shipped with a tracking number - Paid -> Shipped (P1 + P4)
+      security: [{sessionCookie: []}]
+      parameters:
+        - {name: public_id, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [csrf_token, tracking_number]
+              properties:
+                csrf_token: {type: string}
+                tracking_number: {type: string, pattern: "^[A-Za-z0-9-]{6,40}$"}
+      responses:
+        "302": {$ref: '#/components/responses/Redirect'}
+        "403": {$ref: '#/components/responses/Forbidden'}
+
+  # ---------------------------------------------------------------- Gateway
+  /v1/charges:
+    servers:
+      - url: http://gateway:6000
+        description: Internal Docker network only
+    post:
+      tags: [Gateway (internal)]
+      summary: "Payment Gateway Simulator: charge a test card"
+      description: |
+        Called only by the marketplace server.
+
+        **Request authentication:** `X-Timestamp` (unix seconds, max 5 min old) and
+        `X-Signature = HMAC-SHA256(request_secret, "<ts>.POST./v1/charges.<sha256(body)>")`.
+
+        **Response authentication:** `X-Gateway-Timestamp` and
+        `X-Gateway-Signature = HMAC-SHA256(response_secret, "<ts>.<sha256(body)>")`.
+
+        `TEST-APPROVE` is approved, anything else is declined. The same idempotency key always
+        returns the same charge; reusing it with other parameters returns 409.
+      parameters:
+        - {name: X-Timestamp, in: header, required: true, schema: {type: string}}
+        - {name: X-Signature, in: header, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [card_label, amount, currency, idempotency_key, merchant_id]
+              additionalProperties: false
+              properties:
+                card_label: {type: string, example: TEST-APPROVE}
+                amount: {type: integer, description: cents, example: 2250}
+                currency: {type: string, enum: [USD]}
+                idempotency_key: {type: string}
+                merchant_id: {type: string, example: marketplace-001}
+      responses:
+        "200":
+          description: Approved or Declined (signed)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  charge_id: {type: string, example: ch_0f3c...}
+                  status: {type: string, enum: [Approved, Declined]}
+                  amount: {type: integer}
+                  currency: {type: string}
+                  idempotency_key: {type: string}
+                  merchant_id: {type: string}
+        "400": {description: Invalid body}
+        "401": {description: Bad or missing signature / stale timestamp}
+        "409": {description: Idempotency key reused with different parameters}

@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>{{ 'Edit product' if product else 'New product' }}</h1>
+<form method="post" class="form">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <label>Name <input name="name" required maxlength="120" value="{{ form.get('name','') }}"></label>
+  <label>Description <textarea name="description" maxlength="2000">{{ form.get('description','') }}</textarea></label>
+  <label>Price (USD) <input name="price" required inputmode="decimal" placeholder="19.99" value="{{ form.get('price','') }}"></label>
+  <label>Stock <input name="stock" required inputmode="numeric" value="{{ form.get('stock','') }}"></label>
+  {% if not product %}
+  <label>Status
+    <select name="status">
+      <option value="Draft">Draft</option>
+      <option value="Published">Published (verified sellers only)</option>
+    </select>
+  </label>
+  {% endif %}
+  <button type="submit">Save</button>
+</form>
+{% endblock %}

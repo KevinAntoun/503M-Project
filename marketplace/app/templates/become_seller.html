@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Become a seller</h1>
+<p>You keep your buyer account. An admin must verify your store before you can publish products. Until then you can create Draft products.</p>
+<form method="post" class="form">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <label>Store name <input name="store_name" required maxlength="80"></label>
+  <button type="submit">Apply</button>
+</form>
+{% endblock %}

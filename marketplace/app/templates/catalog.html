@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Products</h1>
+<form method="get" class="search">
+  <input type="search" name="q" value="{{ q }}" placeholder="Search products" maxlength="80">
+  <button type="submit">Search</button>
+</form>
+<div class="grid">
+  {% for p in products %}
+  <a class="card" href="{{ url_for('web.product_detail', product_id=p.id) }}">
+    <h3>{{ p.name }}</h3>
+    <p class="muted">{{ p.seller.seller_profile.store_name if p.seller.seller_profile else '' }}</p>
+    <p class="price">{{ p.price_cents|money }}</p>
+    <p class="muted">{{ p.stock }} in stock</p>
+  </a>
+  {% else %}
+  <p>No products found.</p>
+  {% endfor %}
+</div>
+{% endblock %}

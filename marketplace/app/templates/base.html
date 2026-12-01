@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf_token() }}">
+  <title>{% block title %}Marketplace{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="{{ url_for('web.catalog') }}">Multi-Vendor Marketplace</a>
+  <nav>
+    {# Hiding links is only for convenience. Access control is enforced on the server. #}
+    {% if current_user.is_authenticated %}
+      {% if current_user.has_role('buyer') %}
+        <a href="{{ url_for('web.checkout_page') }}">Cart <span id="cart-count"></span></a>
+        <a href="{{ url_for('web.my_orders') }}">My orders</a>
+      {% endif %}
+      {% if current_user.has_role('seller') %}
+        <a href="{{ url_for('web.seller_products') }}">My products</a>
+        <a href="{{ url_for('web.seller_orders') }}">Sales</a>
+      {% elif current_user.has_role('buyer') %}
+        <a href="{{ url_for('web.become_seller') }}">Become a seller</a>
+      {% endif %}
+      <a href="{{ url_for('web.change_password') }}">Password</a>
+      <form method="post" action="{{ url_for('web.logout') }}" class="inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="link">Log out ({{ current_user.full_name }})</button>
+      </form>
+    {% else %}
+      <a href="{{ url_for('web.login') }}">Log in</a>
+      <a href="{{ url_for('web.register') }}">Register</a>
+    {% endif %}
+    <a href="/api/docs">API docs</a>
+  </nav>
+</header>
+<main>
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for cat, msg in messages %}<div class="flash {{ cat }}">{{ msg }}</div>{% endfor %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+</main>
+<script src="{{ url_for('static', filename='cart.js') }}"></script>
+</body>
+</html>

@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>My products</h1>
+{% if current_user.seller_verification != 'Verified' %}
+<div class="flash error">Your store is not verified yet. You can create Draft products only.</div>
+{% endif %}
+<p><a class="button" href="{{ url_for('web.seller_product_new') }}">New product</a></p>
+<table class="table">
+  <thead><tr><th>Name</th><th>Price</th><th>Stock</th><th>Status</th><th></th></tr></thead>
+  <tbody>
+  {% for p in products %}
+    <tr><td>{{ p.name }}</td><td>{{ p.price_cents|money }}</td><td>{{ p.stock }}</td>
+      <td><span class="badge {{ p.status|lower }}">{{ p.status }}</span></td>
+      <td class="actions">
+        <a href="{{ url_for('web.seller_product_edit', product_id=p.id) }}">Edit</a>
+        {% if p.status == 'Draft' %}
+        <form method="post" action="{{ url_for('web.seller_product_publish', product_id=p.id) }}" class="inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit">Publish</button></form>
+        {% else %}
+        <form method="post" action="{{ url_for('web.seller_product_unpublish', product_id=p.id) }}" class="inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit">Unpublish</button></form>
+        {% endif %}
+      </td></tr>
+  {% else %}<tr><td colspan="5">No products yet.</td></tr>{% endfor %}
+  </tbody>
+</table>
+{% endblock %}

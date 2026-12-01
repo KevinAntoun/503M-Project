@@ -1,0 +1,72 @@
+# Start everything with ONE command:   docker compose up --build
+# Marketplace: http://localhost:5000      Swagger UI: http://localhost:5000/api/docs
+name: mvm
+
+services:
+  secrets-init:
+    image: python:3.12-slim
+    command: ["python", "/init/make_secrets.py"]
+    volumes:
+      - secrets:/secrets
+      - ./scripts:/init:ro
+    network_mode: none
+    restart: "no"
+
+  gateway:
+    build: ./gateway
+    environment:
+      GATEWAY_DB_PATH: /data/gateway.db
+      GATEWAY_MERCHANT_ID: marketplace-001
+      GATEWAY_REQUEST_SECRET_FILE: /run/mvm-secrets/shared/gateway_request
+      GATEWAY_RESPONSE_SECRET_FILE: /run/mvm-secrets/shared/gateway_response
+    volumes:
+      - gateway-data:/data
+      - secrets:/run/mvm-secrets:ro
+    networks: [payments]          # internal network only: not reachable from outside
+    depends_on:
+      secrets-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:6000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  marketplace:
+    build: ./marketplace
+    environment:
+      DATABASE_URL: sqlite:////data/marketplace.db
+      LOG_DIR: /data/logs
+      GATEWAY_URL: http://gateway:6000
+      GATEWAY_MERCHANT_ID: marketplace-001
+      MARKETPLACE_SECRET_KEY_FILE: /run/mvm-secrets/marketplace/secret_key
+      GATEWAY_REQUEST_SECRET_FILE: /run/mvm-secrets/shared/gateway_request
+      GATEWAY_RESPONSE_SECRET_FILE: /run/mvm-secrets/shared/gateway_response
+      COOKIE_SECURE: "0"          # set to 1 when served over HTTPS
+    ports:
+      - "5000:5000"
+    volumes:
+      - marketplace-data:/data
+      - secrets:/run/mvm-secrets:ro
+    networks: [web, payments]
+    depends_on:
+      gateway:
+        condition: service_healthy
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+networks:
+  web: {}
+  payments:
+    internal: true
+
+volumes:
+  secrets: {}
+  marketplace-data: {}
+  gateway-data: {}

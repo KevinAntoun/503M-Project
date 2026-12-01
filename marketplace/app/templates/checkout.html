@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Checkout{% endblock %}
+{% block content %}
+<h1>Cart and checkout</h1>
+<p class="muted">Prices shown here are for display. The server recalculates every price, discount and total from the database.</p>
+<form method="post" action="{{ url_for('web.checkout_submit') }}" id="checkout-form" class="form wide">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <input type="hidden" name="idempotency_key" value="{{ idempotency_key }}">
+  <table class="table" id="cart-table">
+    <thead><tr><th>Product</th><th>Unit price</th><th>Quantity</th><th></th></tr></thead>
+    <tbody></tbody>
+  </table>
+  <p id="cart-empty" class="muted">Your cart is empty.</p>
+  <label>Shipping address <textarea name="shipping_address" required minlength="5" maxlength="300"></textarea></label>
+  <label>Coupon code (optional) <input name="coupon_code" maxlength="32"></label>
+  <button type="button" id="quote-btn">Check coupon / see total</button>
+  <div id="quote" class="quote"></div>
+  <label>Test card
+    <select name="card_label">
+      <option value="TEST-APPROVE">TEST-APPROVE</option>
+      <option value="TEST-DECLINE">TEST-DECLINE</option>
+    </select>
+  </label>
+  <button type="submit" id="pay-btn">Pay now</button>
+</form>
+{% endblock %}

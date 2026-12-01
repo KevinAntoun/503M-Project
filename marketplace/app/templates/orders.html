@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>My orders</h1>
+<table class="table">
+  <thead><tr><th>Order</th><th>Date</th><th>Status</th><th>Total</th></tr></thead>
+  <tbody>
+  {% for o in orders %}
+    <tr><td><a href="{{ url_for('web.order_detail', public_id=o.public_id) }}">{{ o.public_id[:8] }}</a></td>
+        <td>{{ o.created_at.strftime('%Y-%m-%d %H:%M') }}</td><td><span class="badge {{ o.status|lower }}">{{ o.status }}</span></td>
+        <td>{{ o.total_cents|money }}</td></tr>
+  {% else %}<tr><td colspan="4">No orders yet.</td></tr>{% endfor %}
+  </tbody>
+</table>
+{% endblock %}

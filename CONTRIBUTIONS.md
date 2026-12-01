@@ -9,4 +9,3 @@
 | Marc Mdawar | Coupons, orders state machine, Finance API, logging, rate limiting | `app/services/coupons.py`, `app/services/orders.py`, `app/audit.py`, `app/security/ratelimit.py`, `tests/test_business_logic.py` |
 | Joseph Ghanem | Web frontend (Buyer/Seller), OpenAPI documentation, seed script, threat model document, attack script | `app/web/`, `templates/`, `static/`, `openapi.yaml`, `seed.py`, `THREAT_MODEL.md`, `scripts/attack_demo.py` |
 
-AI tools were used to help write code and documentation; the team reviewed, tested and is responsible for all of it.

@@ -1,7 +1,11 @@
 """Application factory for the Multi-Vendor Marketplace."""
+import sqlite3
+from urllib.parse import urlsplit
+
 from flask import Flask, jsonify, redirect, render_template, request, session, url_for
 from flask_limiter.errors import RateLimitExceeded
 from flask_wtf.csrf import CSRFError
+from sqlalchemy.exc import OperationalError
 from werkzeug.exceptions import HTTPException
 
 from .audit import audit, init_audit_logging
@@ -21,6 +25,12 @@ def create_app(test_config: dict | None = None) -> Flask:
         app.config.from_object(Config())
         if test_config:
             app.config.update(test_config)
+
+    if not app.config.get("GATEWAY_TRANSPORT") and not app.config.get("TESTING"):
+        gateway_url = urlsplit(app.config["GATEWAY_URL"])
+        if (gateway_url.scheme != "https" or not gateway_url.hostname or gateway_url.username
+                or gateway_url.password or gateway_url.path.rstrip("/") or gateway_url.query or gateway_url.fragment):
+            raise RuntimeError("GATEWAY_URL must be an HTTPS origin.")
 
     app.config["PROVIDE_AUTOMATIC_OPTIONS"] = False
     init_audit_logging(app)
@@ -74,19 +84,16 @@ def create_app(test_config: dict | None = None) -> Flask:
 def _register_security_headers(app):
     @app.after_request
     def headers(resp):
-        if request.path.startswith("/api/docs"):
-            csp = ("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-                   "script-src 'self'; frame-ancestors 'none'")
-        else:
-            csp = ("default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
-                   "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'")
+        csp = ("default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
+               "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'")
         resp.headers["Content-Security-Policy"] = csp
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["X-Frame-Options"] = "DENY"
-        resp.headers["Referrer-Policy"] = "no-referrer"
+        # Flask-WTF checks the referrer on HTTPS form submissions.
+        resp.headers["Referrer-Policy"] = "same-origin"
         resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-        if app.config.get("SESSION_COOKIE_SECURE"):
-            resp.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        if request.is_secure and (max_age := app.config.get("HSTS_MAX_AGE", 0)):
+            resp.headers["Strict-Transport-Security"] = f"max-age={max_age}"
         if not request.path.startswith("/static"):
             resp.headers["Cache-Control"] = "no-store"
         return resp
@@ -140,3 +147,14 @@ def _register_error_handlers(app):
         if _wants_json():
             return jsonify(error="Internal error"), 500
         return render_template("error.html", code=500, message="Something went wrong."), 500
+
+    @app.errorhandler(OperationalError)
+    def database_error(err):
+        code = getattr(err.orig, "sqlite_errorcode", 0)
+        if code & 255 not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+            return unexpected(err)
+        db.session.rollback()
+        audit("database.busy")
+        message = "The database is busy. Please try again shortly."
+        body = jsonify(error=message) if _wants_json() else render_template("error.html", code=503, message=message)
+        return body, 503, {"Retry-After": "2"}

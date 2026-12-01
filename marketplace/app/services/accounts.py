@@ -3,13 +3,15 @@ import hashlib
 import re
 import secrets
 from datetime import timedelta
+from threading import BoundedSemaphore
 
 from argon2 import PasswordHasher
-from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+from argon2.exceptions import InvalidHashError, VerificationError
 from email_validator import EmailNotValidError, validate_email
 from flask import current_app
+from sqlalchemy import select
 
-from ..audit import audit
+from ..audit import audit, commit_with_audit
 from ..extensions import db
 from ..models import (ROLE_BUYER, ROLE_SELLER, SELLER_UNVERIFIED, SELLER_VERIFIED, ApiToken, SellerProfile, User,
                       WebSession, utcnow)
@@ -17,6 +19,7 @@ from .errors import ServiceError
 
 ph = PasswordHasher()  # Argon2id with library defaults (memory-hard)
 _DUMMY_HASH = ph.hash("dummy-password-for-timing")
+_LOGIN_HASH_SLOTS = BoundedSemaphore(3)
 PHONE_RE = re.compile(r"^\+?[0-9][0-9 \-]{6,19}$")
 NAME_RE = re.compile(r"^[^\x00-\x1f<>]{2,120}$")
 STORE_RE = re.compile(r"^[A-Za-z0-9 '&.\-]{3,80}$")
@@ -26,6 +29,8 @@ GENERIC_LOGIN_ERROR = "Invalid email or password."
 def normalize_email(raw) -> str:
     if not isinstance(raw, str):
         raise ServiceError("Email is required.")
+    if len(raw.strip()) > 254:
+        raise ServiceError("Please enter a valid email address.")
     try:
         return validate_email(raw.strip(), check_deliverability=False).normalized.lower()
     except EmailNotValidError as exc:
@@ -70,25 +75,39 @@ def authenticate(email, password) -> User:
         email = normalize_email(email)
     except ServiceError:
         email = None
-    user = User.query.filter_by(email=email).first() if email else None
-    now = utcnow()
+    db.session.rollback()  # Release any transaction opened by the route's actor lookup.
+    snapshot = None
+    if email:
+        with db.engine.connect().execution_options(mvm_read_only=True) as conn:
+            snapshot = conn.execute(select(User.id, User.password_hash, User.locked_until)
+                                    .where(User.email == email)).one_or_none()
     candidate = password if isinstance(password, str) and len(password) <= 128 else ""
-    locked = user is not None and user.locked_until is not None and user.locked_until > now
-
-    if user is None or locked:
+    locked = snapshot is not None and snapshot.locked_until is not None and snapshot.locked_until > utcnow()
+    if not _LOGIN_HASH_SLOTS.acquire(blocking=False):
+        audit("auth.login_busy")
+        raise ServiceError("Too many sign-in requests. Please try again shortly.", 429)
+    try:
+        use_dummy = snapshot is None or locked
         try:
-            ph.verify(_DUMMY_HASH, candidate)
+            ok = ph.verify(_DUMMY_HASH if use_dummy else snapshot.password_hash, candidate)
         except (VerificationError, InvalidHashError):
-            pass
-        audit("auth.login.failure", user_id=user.id if locked else None,
+            ok = False
+        rehashed = (hash_password(candidate) if not use_dummy and ok
+                    and ph.check_needs_rehash(snapshot.password_hash) else None)
+    finally:
+        _LOGIN_HASH_SLOTS.release()
+    if use_dummy:
+        audit("auth.login.failure", user_id=snapshot.id if locked else None,
               reason="locked" if locked else "unknown_user")
         raise ServiceError(GENERIC_LOGIN_ERROR, 401)
 
-    try:
-        ph.verify(user.password_hash, candidate)
-        ok = True
-    except (VerifyMismatchError, VerificationError, InvalidHashError):
-        ok = False
+    # Publish the result only if the credential is still current after hashing.
+    user = db.session.get(User, snapshot.id, populate_existing=True, with_for_update=True)
+    now = utcnow()
+    if (user is None or user.email != email or user.password_hash != snapshot.password_hash
+            or user.locked_until is not None and user.locked_until > now):
+        audit("auth.login.failure", user_id=snapshot.id, reason="account_changed_during_sign_in")
+        raise ServiceError(GENERIC_LOGIN_ERROR, 401)
 
     if not ok:
         user.failed_logins += 1
@@ -104,8 +123,8 @@ def authenticate(email, password) -> User:
         audit("auth.login.failure", user_id=user.id, reason="suspended")
         raise ServiceError("This account is suspended.", 403)
 
-    if ph.check_needs_rehash(user.password_hash):
-        user.password_hash = hash_password(password)
+    if rehashed:
+        user.password_hash = rehashed
     user.failed_logins = 0
     user.locked_until = None
     # The caller commits with session issuance so credential changes cannot
@@ -116,11 +135,13 @@ def authenticate(email, password) -> User:
 
 def issue_api_token(user: User) -> tuple[str, ApiToken]:
     raw = secrets.token_urlsafe(32)
+    now = utcnow()
+    ApiToken.query.filter(ApiToken.user_id == user.id, ApiToken.expires_at <= now).delete()
     token = ApiToken(
         user_id=user.id,
         token_hash=hashlib.sha256(raw.encode()).hexdigest(),
         session_version=user.session_version,
-        expires_at=utcnow() + current_app.config["API_TOKEN_LIFETIME"],
+        expires_at=now + current_app.config["API_TOKEN_LIFETIME"],
     )
     db.session.add(token)
     db.session.commit()
@@ -172,7 +193,7 @@ def change_password(user: User, current_password, new_password):
         raise ServiceError("New password must be different.")
     user.password_hash = hash_password(new_password)
     revoke_all_sessions(user)  # log out every other device
-    audit("account.password_changed", user_id=user.id)
+    commit_with_audit(("account.password_changed", dict(user_id=user.id)))
 
 
 def admin_change_default_credentials(user: User, current_password, new_email, new_password):
@@ -193,7 +214,7 @@ def admin_change_default_credentials(user: User, current_password, new_email, ne
     user.password_hash = hash_password(new_password)
     user.must_change_credentials = False
     revoke_all_sessions(user)
-    audit("admin.change_default_credentials", user_id=user.id)
+    commit_with_audit(("admin.change_default_credentials", dict(user_id=user.id)))
 
 
 def apply_as_seller(user: User, store_name) -> SellerProfile:
@@ -222,8 +243,7 @@ def verify_seller(admin: User, target: User):
     target.seller_profile.verification = SELLER_VERIFIED
     target.seller_profile.verified_at = utcnow()
     target.seller_profile.verified_by = admin.id
-    db.session.commit()
-    audit("admin.verify_seller", admin_id=admin.id, target_user_id=target.id)
+    commit_with_audit(("admin.verify_seller", dict(admin_id=admin.id, target_user_id=target.id)))
 
 
 def suspend_user(admin: User, target: User):
@@ -231,8 +251,7 @@ def suspend_user(admin: User, target: User):
         raise ServiceError("Account is already suspended.", 409)
     target.status = "suspended"
     revoke_all_sessions(target)  # existing sessions stop working immediately
-    db.session.commit()
-    audit("admin.suspend_account", admin_id=admin.id, target_user_id=target.id)
+    commit_with_audit(("admin.suspend_account", dict(admin_id=admin.id, target_user_id=target.id)))
 
 
 def reactivate_user(admin: User, target: User):
@@ -241,8 +260,7 @@ def reactivate_user(admin: User, target: User):
     target.status = "active"
     target.failed_logins = 0
     target.locked_until = None
-    db.session.commit()
-    audit("admin.reactivate_account", admin_id=admin.id, target_user_id=target.id)
+    commit_with_audit(("admin.reactivate_account", dict(admin_id=admin.id, target_user_id=target.id)))
 
 
 def user_to_dict(u: User) -> dict:

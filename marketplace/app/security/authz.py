@@ -14,6 +14,7 @@ from functools import wraps
 
 from flask import abort, current_app, g, request
 from flask_login import current_user
+from sqlalchemy.exc import OperationalError
 from werkzeug.exceptions import HTTPException, NotFound
 
 from ..audit import audit
@@ -106,7 +107,7 @@ def policy_required(action: str, load=None, context=None):
             except NotFound:
                 _enforce_decision(subject, engine.decide(action, subject, resource_missing=True))
                 raise
-            except HTTPException:
+            except (HTTPException, OperationalError):
                 raise
             except Exception as exc:
                 reason = f"policy attributes unavailable: {type(exc).__name__}"

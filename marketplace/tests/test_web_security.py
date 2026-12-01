@@ -2,10 +2,11 @@
 open redirect, user enumeration, security headers, logging."""
 import json
 import os
+import re
 
 import pytest
 
-from conftest import (REQ_SECRET, RESP_SECRET, checkout, gateway_transport_factory, order_id_from, product_id,
+from conftest import (PASSWORDS, REQ_SECRET, RESP_SECRET, checkout, gateway_transport_factory, order_id_from, product_id,
                       web_login)
 
 from app import create_app
@@ -25,18 +26,36 @@ def strict_app(tmp_path):
     with a.app_context():
         limiter.reset()
         from seed import seed
-        seed()
+        seed(PASSWORDS)
     yield a
     with a.app_context():
         limiter.reset()
         db.session.remove()
         db.engine.dispose()
+    if handler := a.extensions.get("audit_file"):
+        handler.close()
 
 
 def test_csrf_token_required_on_web_forms(strict_app):
     c = strict_app.test_client()
     r = c.post("/login", data={"email": "buyer@marketplace.lb", "password": "Buyer1-Pass-2026"})
     assert r.status_code == 400  # no CSRF token -> rejected
+
+
+def test_https_form_login_and_secure_cookie(strict_app):
+    strict_app.config.update(SESSION_COOKIE_SECURE=True, HSTS_MAX_AGE=31536000)
+    client = strict_app.test_client()
+    origin = "https://localhost:5000"
+    form = client.get("/login", base_url=origin)
+    assert form.headers["Referrer-Policy"] == "same-origin"
+    assert form.headers["Strict-Transport-Security"] == "max-age=31536000"
+    csrf = re.search(r'name="csrf_token" value="([^"]+)"', form.text).group(1)
+    login = client.post("/login", base_url=origin, headers={"Referer": origin + "/login"},
+                        data={"email": "buyer@marketplace.lb", "password": PASSWORDS["buyer@marketplace.lb"],
+                              "csrf_token": csrf})
+    assert login.status_code == 302
+    assert any("Secure" in cookie and "HttpOnly" in cookie for cookie in login.headers.getlist("Set-Cookie"))
+    assert client.get("/orders", base_url=origin).status_code == 200
 
 
 def test_login_is_rate_limited(strict_app):

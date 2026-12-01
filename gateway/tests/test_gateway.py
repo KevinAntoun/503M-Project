@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -60,6 +61,18 @@ def test_idempotent_replay_returns_same_charge(client):
     a = post(client, payload()).json
     b = post(client, payload()).json
     assert a["charge_id"] == b["charge_id"]
+    assert a["request_hash"] == b["request_hash"]
+
+
+def test_gateway_adds_fingerprint_to_older_receipts(client):
+    result = post(client, payload()).json
+    stored = dict(result)
+    del stored["request_hash"]
+    db_path = client.application.config["DB_PATH"]
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE charges SET response_body = ? WHERE charge_id = ?",
+                     (json.dumps(stored), result["charge_id"]))
+    assert post(client, payload()).json == result
 
 
 def test_gateway_instances_share_idempotency(client):

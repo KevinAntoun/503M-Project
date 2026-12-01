@@ -1,6 +1,9 @@
 {% extends "base.html" %}
 {% block content %}
 <h1>My orders</h1>
+{% if pending %}
+<p><a href="{{ url_for('web.checkout_pending', attempt_id=pending.public_id) }}">Check pending payment</a></p>
+{% endif %}
 <table class="table">
   <thead><tr><th>Order</th><th>Date</th><th>Status</th><th>Total</th></tr></thead>
   <tbody>

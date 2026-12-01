@@ -1,7 +1,7 @@
 import re
 from datetime import datetime, timezone
 
-from ..audit import audit
+from ..audit import audit, commit_with_audit
 from ..extensions import db
 from ..models import Coupon, CouponRedemption, utcnow
 from ..money import MoneyError, parse_amount_to_cents, parse_percentage_to_bp, percent_of
@@ -92,8 +92,8 @@ def create_coupon(officer, data: dict) -> Coupon:
     coupon = Coupon(code=code, type=ctype, percent_bp=percent_bp, amount_cents=amount_cents,
                     valid_from=valid_from, valid_until=valid_until, max_uses=max_uses, created_by=officer.id)
     db.session.add(coupon)
-    db.session.commit()
-    audit("finance.coupon_created", officer_id=officer.id, coupon_id=coupon.id, code=code)
+    db.session.flush()
+    commit_with_audit(("finance.coupon_created", dict(officer_id=officer.id, coupon_id=coupon.id)))
     return coupon
 
 

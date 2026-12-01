@@ -55,12 +55,14 @@ def app(tmp_path):
     limiter.enabled = False
     with test_app.app_context():
         from seed import seed
-        seed()
+        seed(PASSWORDS)
     yield test_app
     limiter.enabled = True
     with test_app.app_context():
         db.session.remove()
         db.engine.dispose()
+    if handler := test_app.extensions.get("audit_file"):
+        handler.close()
 
 
 @pytest.fixture
@@ -73,6 +75,7 @@ def client(app):
 PASSWORDS = {
     "admin@marketplace.lb": "Admin-Default-2026",
     "finance1@marketplace.lb": "Finance1-Pass-2026",
+    "finance2@marketplace.lb": "Finance2-Pass-2026",
     "buyer@marketplace.lb": "Buyer1-Pass-2026",
     "buyer2@marketplace.lb": "Buyer2-Pass-2026",
     "seller.verified@marketplace.lb": "Seller1-Pass-2026",

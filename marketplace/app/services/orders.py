@@ -7,7 +7,7 @@ import re
 from flask import current_app
 from sqlalchemy import update
 
-from ..audit import audit
+from ..audit import commit_with_audit
 from ..extensions import db
 from ..models import Order
 from .errors import ServiceError
@@ -30,10 +30,9 @@ def _transition(order: Order, action: str, extra_where, values: dict, actor_id: 
     if res.rowcount != 1:
         db.session.rollback()
         raise ServiceError("The order changed in the meantime. Reload and try again.", 409)
-    db.session.commit()
+    commit_with_audit(("order.state_change", dict(order=order.public_id, from_state=old_state, to_state=new_state,
+                                                 trigger=action, actor_id=actor_id)))
     db.session.refresh(order)
-    audit("order.state_change", order=order.public_id, from_state=old_state, to_state=new_state,
-          trigger=action, actor_id=actor_id)
     return order
 
 

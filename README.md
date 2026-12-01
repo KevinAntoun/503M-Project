@@ -8,37 +8,52 @@ It has two services, each with its own database:
 | `marketplace` | Web UI (Buyers, Sellers), JSON API (Admin, Finance Officer), central policy module | `5000` (published) |
 | `gateway` | Payment Gateway Simulator (`POST /v1/charges`), HMAC-signed requests and responses | `6000` (internal Docker network only) |
 
-## Start everything (one command)
+## Start the local demo
 
 ```bash
-docker compose up --build
+docker compose up --build -d
+docker compose cp marketplace:/run/mvm-secrets/marketplace/browser-ca.crt ./marketplace-browser-ca.crt
 ```
 
-* Marketplace: <http://localhost:5000>
-* Swagger UI (every endpoint): <http://localhost:5000/api/docs>, available after staff web login
-* Logs: `docker compose logs -f marketplace` or `docker compose exec marketplace tail -f /data/logs/audit.log`
+Trust the exported certificate authority in the browser profile used for the demo.
+API clients can use it directly with their certificate authority option.
 
-On first start, a one-shot `secrets-init` container creates random secrets (Flask key + the two gateway HMAC
-keys) on a private volume. The seed script runs automatically. Nothing secret is stored in the repository.
+```bash
+curl --cacert marketplace-browser-ca.crt https://localhost:5000/api/products
+```
 
-Compose binds to loopback for the local demo. For an alternate deployment, configure
-`MARKETPLACE_BIND_HOST` and `MARKETPLACE_TRUSTED_HOSTS` explicitly and complete staff credential setup
-before making the instance reachable. When serving over HTTPS, also set `MARKETPLACE_COOKIE_SECURE=1`.
+* Marketplace <https://localhost:5000>
+* Staff API documentation <https://localhost:5000/api/docs>
+* Audit stream `docker compose logs -f marketplace`
 
-Reset to a clean state: `docker compose down -v` then `docker compose up --build`.
+Compose binds to loopback by default. Configure `MARKETPLACE_BIND_HOST` and
+`MARKETPLACE_TRUSTED_HOSTS` before changing where the instance is reachable.
+List the exact DNS names or IP addresses clients will use in the trusted hosts setting.
+Each one is included in the browser certificate.
+For a dedicated HTTPS hostname, configure `MARKETPLACE_HSTS_MAX_AGE` in
+seconds when the deployment is ready to enforce HTTPS across that hostname.
 
-## Seeded accounts
+## Demo accounts
 
-| Role | Email | Password | Notes |
-|---|---|---|---|
-| Admin (default) | `admin@marketplace.lb` | `Admin-Default-2026` | Must change email **and** password first (`POST /api/admin/credentials`) |
-| Finance Officer | `finance1@marketplace.lb` | `Finance1-Pass-2026` | |
-| Finance Officer | `finance2@marketplace.lb` | `Finance2-Pass-2026` | |
-| Buyer | `buyer@marketplace.lb` | `Buyer1-Pass-2026` | Alice |
-| Buyer | `buyer2@marketplace.lb` | `Buyer2-Pass-2026` | Bob |
-| Buyer + Seller (Verified) | `seller.verified@marketplace.lb` | `Seller1-Pass-2026` | Store "Cedar Goods" |
-| Buyer + Seller (Unverified) | `seller.unverified@marketplace.lb` | `Seller2-Pass-2026` | Store "New Shop" — drafts only |
-| Buyer + Seller (Verified) | `hybrid@marketplace.lb` | `Hybrid1-Pass-2026` | Owns "Hybrid Mug" — for the P3 self-dealing test |
+Each installation generates unique credentials in a bootstrap volume accessible to
+the provisioning job. Run this command in a private terminal to retrieve them.
+
+```bash
+docker compose run --rm --no-deps --entrypoint cat marketplace-init /run/mvm-bootstrap/credentials.json
+```
+
+| Role | Initial email | Notes |
+|---|---|---|
+| Admin | `admin@marketplace.lb` | Replace email and password through `POST /api/admin/credentials` before privileged actions |
+| Finance Officer | `finance1@marketplace.lb`, `finance2@marketplace.lb` | Set individual passwords through `POST /api/auth/password` |
+| Buyer | `buyer@marketplace.lb`, `buyer2@marketplace.lb` | Alice and Bob |
+| Buyer + Seller (Verified) | `seller.verified@marketplace.lb` | Cedar Goods |
+| Buyer + Seller (Unverified) | `seller.unverified@marketplace.lb` | New Shop, drafts only |
+| Buyer + Seller (Verified) | `hybrid@marketplace.lb` | Hybrid Store |
+
+When upgrading an existing demo, the provisioning job replaces legacy public
+passwords and revokes their sessions. An Admin who already changed their email
+keeps that address. Use the generated Admin password if the upgrade replaced it.
 
 ## Seeded products
 
@@ -67,7 +82,7 @@ Test cards: `TEST-APPROVE` (approved) and `TEST-DECLINE` (declined).
 
 ## How to use
 
-**Buyer / Seller (web):** open <http://localhost:5000>, log in, add products to the cart, check out.
+**Buyer / Seller (web):** open <https://localhost:5000>, log in, add products to the cart, check out.
 Sellers use *My products* and *Sales*. A buyer becomes a seller with *Become a seller*.
 
 **Admin / Finance (API):** open Swagger UI and sign in with the staff web account to load the docs.
@@ -88,34 +103,56 @@ cd marketplace && python -m pytest -q      # policy engine, business logic, and 
 cd ../gateway && python -m pytest -q       # signatures, idempotency, and validation
 ```
 
-Live attack session against a running system (registers fresh users, safe to repeat):
+## Security operations
+
+* The gateway uses a separate TLS authority trusted by the marketplace and
+  authenticates charges and receipts with separate signing keys. Each signed
+  receipt includes a fingerprint of the original payment instruction. Upgrade
+  both services together so the marketplace can verify this receipt field.
+  The payment and rate-limit networks are private to their respective services.
+* A checkout that is still awaiting confirmation appears under **My orders**.
+  The marketplace retries the stored payment instruction and uses the original
+  gateway key until it receives a verified decision.
+* Docker keeps a bounded copy of the audit stream outside the application
+  container. The application also rotates its local audit file and records
+  payment, fulfillment and staff changes with the database transaction.
+* For a shared installation, place Docker's storage on an encrypted host
+  filesystem or provide encrypted backing storage for the database, secret and
+  bootstrap volumes. Configure host-side log forwarding to storage controlled
+  by the audit operator when retention must extend beyond the local log copies.
+
+Rotate the Flask and gateway signing keys together during a maintenance window.
+This invalidates browser cookies and preserves the payment and order databases.
 
 ```bash
-python scripts/attack_demo.py --base http://localhost:5000
+docker compose stop marketplace gateway
+docker compose run --rm --no-deps secrets-init --rotate-signing-keys
+docker compose up -d
 ```
 
-Note: on its first run the script performs the admin first-login step and sets the admin to
-`sara.admin@marketplace.lb` / `New-Admin-Pass-2026` (change with `--admin-email` / `--admin-password`).
+The initializer renews the TLS server certificates under the installation's
+existing certificate authorities. Keep access to the signing and bootstrap
+volumes restricted to deployment operators.
 
 ## Project layout
 
 ```
-docker-compose.yml          one-command start (secrets-init, gateway, marketplace)
-scripts/make_secrets.py     creates random secrets on first start
-scripts/attack_demo.py      live attack session (35 checks)
+docker-compose.yml          local HTTPS deployment and isolated service networks
+scripts/make_secrets.py     provisions credentials, signing keys and TLS certificates
 gateway/                    Payment Gateway Simulator (own SQLite DB)
 marketplace/
   app/security/policy_config.yaml   RBAC matrix + ABAC assignment + state machine (editable, no code change)
   app/security/policy.py            central policy engine (P1-P4, SOD1, default deny, deny overrides, fail closed)
   app/security/authz.py             @policy_required decorator + "every route must have a policy" check
-  app/services/checkout.py          server-side pricing, atomic checkout, idempotency
+  app/services/checkout.py          server-side pricing, durable reservations, payment recovery
   app/gateway_client.py             signed charge request + verification of the signed answer
   app/services/                     accounts, coupons, orders, products
   app/web/ app/api/                 routes (thin: validation + call to a service)
   openapi.yaml                      Swagger documentation of every endpoint
   seed.py                           seed data (above)
   tests/                            automated tests
-THREAT_MODEL.md             security document: threat model with traceability to code and tests
-STUDY_GUIDE.md              how everything works, demo script, interview questions
+Marketplace Security Report.pdf  data-flow diagram, STRIDE register and security assessment
+THREAT_MODEL.md             editable threat model and implementation references
+STUDY_GUIDE.md              coursework notes and walkthrough
 CONTRIBUTIONS.md            team member contributions
 ```

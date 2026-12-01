@@ -309,3 +309,21 @@ def test_finance_sees_payments_including_failed(app):
     token = api_token(app, "finance1@marketplace.lb")
     rows = app.test_client().get("/api/finance/payments", headers=bearer(token)).json
     assert sorted(r["status"] for r in rows) == ["Approved", "Declined"]
+
+
+def test_finance_can_follow_links_to_older_payments(app, monkeypatch):
+    from app.api import routes
+
+    monkeypatch.setattr(routes, "PAYMENT_PAGE_SIZE", 2)
+    buyer = web_login(app, "buyer@marketplace.lb")
+    oil = product_id(app, "Olive Oil 1L")
+    for _ in range(3):
+        checkout(buyer, [(oil, 1)])
+    finance = app.test_client()
+    headers = bearer(api_token(app, "finance1@marketplace.lb"))
+    newest = finance.get("/api/finance/payments", headers=headers)
+    next_page = newest.headers["Link"].split(">")[0][1:]
+    older = finance.get(next_page, headers=headers)
+    assert len(newest.json) == 2 and len(older.json) == 1
+    assert newest.json[-1]["id"] > older.json[0]["id"]
+    assert "Link" not in older.headers

@@ -1,230 +1,299 @@
-# Security Document — Threat Model with Traceability
+﻿# Multi-Vendor Marketplace Security Report
 
-**EECE 503M Software Security — Multi-Vendor Marketplace**
+American University of Beirut / EECE 503M
 
-Method: data-flow diagram with trust boundaries, then **STRIDE** per element
-(Spoofing, Tampering, Repudiation, Information disclosure, Denial of service, Elevation of privilege).
-Every threat is traced to the requirement it protects, the code that mitigates it, and the automated test that proves it.
+1 December 2026
 
----
+Kevin Antoun, Tara El Khoury, Sara Salameh, Joseph Awaida, Marc Mdawar, Joseph Ghanem
 
-## 1. System overview
+### Executive summary
 
-| Element | Description |
+A buyer’s checkout links three decisions. The marketplace determines whether the buyer can purchase the items, sets the total from its own catalog, and verifies that the gateway approved that exact payment instruction. The marketplace saves the instruction and reservations before contacting the gateway, so it can recover an interrupted checkout without creating a second charge.
+
+The model follows staff identity, private records, money and stock, and service availability through the application. It applies STRIDE to the data flows and explains the controls, the conditions those controls depend on, and the signals an operator can watch.
+
+## Scope and assets
+
+This model covers the Docker Compose course deployment, including the Flask marketplace, its browser and staff API surfaces, the payment simulator, the databases, rate-limit storage, provisioning, and audit output. The deployment serves the marketplace over HTTPS on loopback by default. The gateway and Redis each use an internal network.
+
+### Assumptions that affect the risk assessment
+
+- The course deployment handles synthetic payments at classroom scale. Account information and shipping addresses are treated as private even when used during the demo.
+- The operator controls Docker, trusted hostnames, certificate trust, mounted volumes, deployment configuration, and the system clock. Browsers trust the installation’s browser authority. The marketplace trusts a separate authority for the gateway.
+- The browser, its cart, and client submissions are untrusted. An authenticated user can act within their own role and can send requests outside the normal browser workflow.
+- The model stops at the host and its operator. Host compromise, image and dependency provenance, and real card processing require their own assessment. Shared access changes the assumptions about network exposure, retention, and expected load.
+
+### What the system protects
+
+| Asset | Security objective |
 |---|---|
-| Browser (Visitor, Buyer, Seller) | Server-rendered HTML pages, session cookie, CSRF token on every form |
-| API client (Admin, Finance Officer) | Swagger UI / Postman, `Authorization: Bearer <token>` |
-| Marketplace app (Flask) | Routes → central policy module → services → SQLite DB |
-| Policy module | `policy_config.yaml` (RBAC matrix, ABAC assignment, state machine) + `policy.py` engine |
-| Marketplace DB | Users, roles, products, coupons, orders, payments, tokens (integer cents) |
-| Payment Gateway Simulator | Separate Flask service, own SQLite DB, `POST /v1/charges` |
-| Secrets volume | Random keys created on first start; marketplace key readable by marketplace only |
-| Audit log | JSON lines on stdout and `/data/logs/audit.log` |
+| Credentials, sessions and keys | Keep passwords, bearer tokens and signing material confidential. Revoke access promptly when an account changes. |
+| Customer and seller records | Keep account data, addresses, drafts and order history accessible only to authorized parties. |
+| Prices, stock and coupons | Preserve database prices, valid discounts, inventory and redemption limits under concurrent use. |
+| Charges and order states | Tie every Paid order to one authenticated approval. Preserve the link through recovery and fulfillment. |
+| Audit records and service capacity | Attribute important actions to their actors and keep the catalog, sign-in and checkout usable during expected load. |
 
-## 2. Data-flow diagram and trust boundaries
+## Data-flow diagram
+
+<!-- pdf: dfd-key -->
+
+**Key.** Rectangles show external entities, rounded boxes show processes or external services, and cylinders show data stores. Solid arrows show data flows. Dashed outlines mark trust boundaries.
+
+<!-- pdf: dfd -->
 
 ```mermaid
 flowchart LR
-  subgraph TB1["TB1 - Internet (untrusted)"]
-    V[Visitor / Buyer / Seller<br/>browser]
-    A[Admin / Finance<br/>API client]
-  end
-  subgraph TB2["TB2 - Marketplace container"]
-    R[Routes<br/>web + API]
-    P[Central policy module<br/>RBAC + ABAC]
-    S[Services<br/>checkout, coupons, orders]
-    L[(Audit log)]
-    DB[(Marketplace DB)]
-  end
-  subgraph TB3["TB3 - Internal payments network"]
-    G[Payment Gateway<br/>Simulator]
-    GDB[(Gateway DB)]
-  end
-  K[(Secrets volume)]
-
-  V -- "HTML forms + session cookie + CSRF" --> R
-  A -- "JSON + Bearer token" --> R
-  R --> P
-  P -- "attributes read from DB" --> DB
-  R --> S
-  S --> DB
-  S -- "signed charge request (HMAC)" --> G
-  G -- "signed response (HMAC)" --> S
-  G --> GDB
-  R --> L
-  P --> L
-  K -. "read-only" .-> S
-  K -. "read-only (shared keys only)" .-> G
+    browser["Browser"]
+    staff["Staff API client"]
+    operator["Deployment operator"]
+    subgraph B1["B1 Marketplace application"]
+        market("1.0 Web API and policy")
+        commerce("2.0 Commerce and recovery")
+        market -->|Authorized actions| commerce
+    end
+    subgraph B2["B2 Private payments network"]
+        gateway("Payment gateway simulator")
+    end
+    subgraph B3["B3 Rate limit network"]
+        redis[("Redis counters")]
+    end
+    subgraph B4A["B4 Marketplace data volume"]
+        marketdb[("Marketplace SQLite")]
+    end
+    subgraph B4B["B4 Gateway data volume"]
+        gatewaydb[("Gateway SQLite")]
+    end
+    subgraph B5["B5 Provisioning and credentials"]
+        provision("Offline initializer and seed job")
+        keys[("Secret and bootstrap volumes")]
+    end
+    subgraph B6["B6 Operator audit storage"]
+        logs[("Local and Docker audit logs")]
+    end
+    browser -->|F1 HTTPS| market
+    market -->|F1 HTML and quotes| browser
+    staff -->|F2 HTTPS| market
+    market -->|F2 JSON| staff
+    commerce -->|F3 Signed HTTPS charge| gateway
+    gateway -->|F3 Signed HTTPS receipt| commerce
+    market -->|F4 Rate limit operations| redis
+    market -->|F5 Identity and policy attributes| marketdb
+    commerce -->|F5 Orders and reservations| marketdb
+    gateway -->|F6 Charge ledger| gatewaydb
+    operator -->|F7 Deployment settings| provision
+    provision -->|F7 Keys and bootstrap accounts| keys
+    keys -->|F7 Bootstrap credentials| provision
+    provision -->|F7 Account provisioning| marketdb
+    keys -->|F7 Read only key mount| market
+    keys -->|F7 Read only key mount| gateway
+    market -->|F8 Audit events| logs
+    commerce -->|F8 Order and payment events| logs
+    gateway -->|F8 Charge events| logs
+    style B1 stroke-dasharray: 4 3
+    style B2 stroke-dasharray: 4 3
+    style B3 stroke-dasharray: 4 3
+    style B4A stroke-dasharray: 4 3
+    style B4B stroke-dasharray: 4 3
+    style B5 stroke-dasharray: 4 3
+    style B6 stroke-dasharray: 4 3
 ```
 
-| Boundary | What crosses it | Main controls |
-|---|---|---|
-| **TB1** Internet → marketplace | every user request | authentication, central authorization, input validation, CSRF, rate limits, security headers |
-| **TB2** marketplace → gateway | charge requests / responses | HMAC signatures (two keys), timestamp window, idempotency, amount/currency check, internal-only network |
-| **TB3** app → secrets/DB | keys, data | random secrets on a private volume, separate file permissions per service, non-root, read-only containers |
+The gateway is an external service from the marketplace’s perspective. It runs as a separate simulator on a private Docker network and owns its charge ledger.
 
-## 3. Assets
+## Flows and trust boundaries
 
-| Asset | Why it matters |
+Each boundary describes what can cross and which side is responsible for validating it. The flow identifiers match the diagram and STRIDE register.
+
+| Flow and boundary | Data crossing and protection |
 |---|---|
-| Money flow (order totals, discounts, charges) | Paying less, paying zero, double charges |
-| Order state | Getting goods without a valid payment, skipping steps |
-| Stock and coupon usage counters | Overselling, coupon abuse |
-| Accounts, roles, seller verification | Privilege escalation, fraud |
-| Credentials, sessions, API tokens | Account takeover |
-| Gateway HMAC secrets | Forging "Approved" payments |
-| Audit log | Accountability, investigation |
+| F1 · B1 Clients | HTTPS forms, HTML and quote responses. Browsers use a Secure, HttpOnly, SameSite session cookie. State-changing web forms require a CSRF token, and HTTPS form checks use the same-origin referrer. |
+| F2 · B1 Clients | HTTPS JSON and bearer tokens. API actions resolve the token digest and current account from storage. Staff documentation and its assets require a staff browser session. |
+| F3 · B2 Payments | Charge instructions and receipts travel over verified HTTPS on the internal payments network. Separate HMAC keys authenticate each direction. Freshness, receipt fields, the instruction fingerprint and charge uniqueness are checked separately. |
+| F4 · B3 Rate limiting | The marketplace updates expiring counters over Redis’s private Docker network. Isolation from other containers and the host-published listener is the network access control for the counter service. |
+| F5 · B4 Marketplace data | SQLite stores accounts, orders, reservations and transactional audit entries. WAL allows readers during writes. Transactions, foreign keys and database constraints guard state and money invariants. |
+| F6 · B4 Gateway data | The gateway keeps its own durable ledger, keyed by charge ID and idempotency key. The gateway compares each matching request with the recorded instruction fingerprint. |
+| F7 · B5 Provisioning | The offline initializer writes distinct TLS and signing material. The seed job uses a separate bootstrap volume, and service-specific file permissions restrict access to the read-only runtime secret mount. |
+| F8 · B6 Evidence | Services emit structured events. The marketplace rotates its local audit file and commits selected events with business changes. Docker keeps a separate, bounded log stream under host control. |
 
-## 4. Attackers considered
+Evidence anchors: [Docker isolation and mounts](docker-compose.yml#L125), [Flask security setup](marketplace/app/__init__.py#L20), [gateway receipt verification](marketplace/app/gateway_client.py#L84), [database transaction settings](marketplace/app/extensions.py#L22).
 
-* **Anonymous visitor** — tries to reach protected functions, brute force logins, inject.
-* **Malicious buyer** — tampers with checkout requests (Burp), replays requests, races, reads other orders.
-* **Malicious seller** (verified or not) — edits others' products, publishes without verification, buys own items.
-* **Curious/abusive staff** — Admin trying Finance actions or the reverse; admin acting on themselves.
-* **Network attacker / fake gateway** — forges or replays payment responses.
+## Actors and entry points
 
----
+### Who can act at each boundary
 
-## 5. Threats, mitigations and traceability
+- Visitors can browse, register and attempt sign-in. Signed-in buyers and sellers can vary request timing and content, and may hold both customer roles.
+- Admin and Finance have separate powers. A compromised staff credential carries the access granted to that role.
+- A foothold on a private network still leaves payment signatures in place. Network membership, volume mounts and policy changes are under operator or equivalent host control.
 
-Legend — **Code** paths are relative to `marketplace/` unless they start with `gateway/`.
-**Tests** are in `marketplace/tests/` (or `gateway/tests/`). Every row is also exercised live by `scripts/attack_demo.py`.
+### Where requests and data enter
 
-### 5.1 Spoofing
+| Entry point | Boundary and validation |
+|---|---|
+| Catalog, product detail, search and static assets | B1. Public catalog queries filter to published products of active sellers. Search binds parameters. The browser policy governs scripts, framing and content types. |
+| Registration, sign-in, logout and passwords | B1. Browser forms and JSON API routes have separate credential handling. Sign-in budgets are shared across the two entry points. |
+| Checkout, quote, pending payments and orders | B1. Buyer identity, ownership and request bounds govern these routes. The server determines order totals and consumes a verified gateway decision. |
+| Seller application, listings and fulfillment | B1. Seller verification, ownership and the current order state constrain actions. |
+| Admin, finance and Swagger | B1. Staff API routes require bearer authentication and the correct role. Swagger and its assets use the staff browser session. |
+| Gateway charge endpoint and health probe | B2. The charge endpoint requires a fresh HMAC and validates the schema and merchant. The internal health probe uses verified HTTPS and returns service status. |
+| Recovery, credentials, storage and logs | B4–B6. The recovery worker reads durable attempts. The start-up jobs and mounts are operator controlled. Business data and audit output remain separate from public routes. |
 
-| ID | Threat | Mitigation | Code | Test |
-|---|---|---|---|---|
-| S1 | Password guessing / credential stuffing | Argon2id hashes; failed logins rate-limited per IP (20/min) and per email (5/min); 5 failures lock the account 5 min | `app/services/accounts.py::authenticate`, `app/security/ratelimit.py`, `app/web/routes.py::login`, `app/api/routes.py::api_login` | `test_web_security.py::test_login_is_rate_limited`, `::test_account_lockout_after_repeated_failures` |
-| S2 | User enumeration through login errors or timing | Same message and status for unknown user and wrong password; dummy Argon2 check for unknown users | `accounts.py::authenticate` (`_DUMMY_HASH`) | `test_login_errors_do_not_reveal_accounts` |
-| S3 | Default admin credentials reused | `must_change_credentials`; policy **SYS-FIRST-LOGIN** denies everything except changing email + password; old tokens revoked | `app/security/policy.py::_decide`, `policy_config.yaml: first_login_allowed`, `accounts.py::admin_change_default_credentials` | `test_policy_engine.py::test_default_admin_must_change_credentials_first`, `test_access_control.py::test_default_admin_blocked_until_credentials_changed` |
-| S4 | Session fixation / theft | Session cleared on login; cookie `HttpOnly`, `SameSite=Lax`, `Secure` when HTTPS (`COOKIE_SECURE=1`); Flask-Login `session_protection="strong"`; 2 h lifetime | `app/web/routes.py::login`, `app/config.py`, `app/__init__.py` | `test_web_security.py::test_security_headers` |
-| S5 | Suspended user keeps using an open session / token | Session id contains `session_version`; suspension bumps it and deletes tokens; checked on **every** request (`user_loader`, `load_bearer_user`) and by **SYS-ACTIVE** | `app/models.py::User.get_id`, `app/__init__.py::load_user`, `app/security/authz.py::load_bearer_user`, `accounts.py::suspend_user` | `test_access_control.py::test_suspension_kills_existing_sessions_immediately`, `test_policy_engine.py::test_suspended_user_denied_everything` |
-| S6 | Fake gateway answers "Approved" | Response signed with HMAC-SHA256 (gateway **response** key), verified with `hmac.compare_digest` before trusting any field | `app/gateway_client.py::verify_response`, `gateway/gateway_app.py::signed_json` | `test_payment_integrity.py::test_forged_signature_is_rejected`, `::test_missing_signature_is_rejected` |
-| S7 | Someone other than the marketplace calls the gateway | Requests signed with a different HMAC key (**request** key) over timestamp, method, path and body hash; gateway only on an internal Docker network; merchant ID checked | `gateway/gateway_app.py::charge`, `gateway/signing.py`, `docker-compose.yml (payments: internal)` | `gateway/tests/test_gateway.py::test_bad_signature_rejected` |
-| S8 | Open redirect after login (phishing) | `next` accepted only as a local path | `app/web/routes.py::_safe_next` | `test_no_open_redirect_after_login` |
+The [OpenAPI route inventory](marketplace/openapi.yaml) covers browser and API routes, including the gateway endpoint and health probe. Checkout settles through the signed gateway exchange.
 
-### 5.2 Tampering (business logic and payment integrity)
+## Identity and authorization
 
-| ID | Threat | Mitigation | Code | Test |
-|---|---|---|---|---|
-| T1 | Buyer changes price / total / discount / status in the checkout request | Client sends only product IDs, quantities, address, coupon code, card label, idempotency key. Everything else is calculated from the DB; extra fields are ignored and logged as `security.alert` | `app/services/checkout.py::build_quote`, `app/web/routes.py::_reject_tampering` | `test_business_logic.py::test_client_price_and_total_fields_are_ignored`, `::test_quote_shows_server_total` |
-| T2 | Negative, zero, fractional, huge or non-numeric quantities | Digits-only parsing, `1 ≤ qty ≤ min(stock, 1000)`, max 20 lines, no duplicate lines; DB `CHECK (quantity > 0)` | `checkout.py::_positive_int`, `::parse_items`, `models.py::OrderItem` | `test_invalid_quantities_rejected`, `test_duplicate_lines_and_multi_seller_rejected` |
-| T3 | Negative amounts anywhere (prices, coupons) | Strict regex parsing to integer cents; DB `CHECK` constraints on every amount (`price_cents > 0`, `total = subtotal - discount`, `discount <= subtotal` …) | `app/money.py`, `models.py` constraints, `coupons.py::create_coupon` | `test_negative_price_rejected_for_products`, `test_access_control.py::test_coupon_creation_validation` |
-| T4 | Rounding tricks with floats | Integer cents everywhere; percentage discount uses `Decimal` with `ROUND_HALF_UP` | `app/money.py::percent_of` | `test_percentage_rounds_half_up` (9.99 × 15 % = 1.4985 → 1.50) |
-| T5 | Discount larger than the order (negative total) | Discount capped at the subtotal; DB constraint | `coupons.py::discount_for`, `models.py::Order` | `test_discount_never_exceeds_total` |
-| T6 | Reusing a coupon (same buyer) | `UNIQUE(coupon_id, buyer_id)` on `coupon_redemption`, checked in quote and enforced in the transaction | `models.py::CouponRedemption`, `checkout.py::checkout` | `test_coupon_once_per_buyer` |
-| T7 | Using an expired / not-yet-valid / exhausted coupon; guessing codes | Validity and usage checked in the quote **and** again in the conditional `UPDATE`; one generic error message; coupon check rate-limited | `coupons.py::find_usable_coupon`, `checkout.py::checkout` | `test_expired_and_future_coupons_rejected`, `test_coupon_max_uses_across_buyers`, `test_web_security.py::test_coupon_check_is_rate_limited` |
-| T8 | Two checkouts buy the last item / use the coupon's last use (race condition) | Transaction starts with `BEGIN IMMEDIATE` (one writer at a time) **and** conditional updates: `UPDATE product SET stock = stock - q WHERE stock >= q`, `UPDATE coupon … WHERE used_count < max_uses`; row count must be 1 | `app/extensions.py` (SQLite hooks), `checkout.py::checkout` | `test_two_buyers_race_for_the_last_item`, `test_two_buyers_race_for_last_coupon_use` (and 5 parallel buyers in `attack_demo.py`) |
-| T9 | Stock or coupon consumed although payment was declined | Reservations done inside a `SAVEPOINT`; rolled back unless the gateway approves; Failed order recorded after the rollback | `checkout.py::checkout` | `test_declined_payment_changes_nothing` |
-| T10 | Double charge (double click, refresh, replay in Burp) | Idempotency key (UUID per checkout page) unique per buyer; same key + same request → same order, no new charge; same key + different request → 409; deterministic gateway idempotency key; gateway stores keys and rejects mismatched reuse | `checkout.py::checkout`, `models.py (uq_order_idempotency)`, `gateway/gateway_app.py` | `test_same_idempotency_key_charges_once`, `test_same_idempotency_key_parallel`, `test_idempotency_key_reuse_with_other_cart_rejected`, `gateway/tests::test_idempotency_key_reuse_with_other_amount_conflicts` |
-| T11 | One charge ID used for several orders | `UNIQUE(charge_id)` on orders and payments + explicit check before marking Paid | `checkout.py::_charge_id_already_used`, `models.py` | `test_charge_id_attached_to_one_order_only` |
-| T12 | Gateway answer for a different amount / currency / request | Response fields must equal what the server sent: amount = server total, currency = USD, same idempotency key and merchant | `gateway_client.py::verify_response` | `test_amount_mismatch_is_rejected`, `test_currency_mismatch_is_rejected`, `test_idempotency_key_mismatch_is_rejected` |
-| T13 | Replaying an old genuine gateway response | Signed timestamp, 5-minute tolerance, both directions | `gateway_client.py`, `gateway/signing.py::timestamp_is_fresh` | `test_replayed_old_response_is_rejected`, `gateway/tests::test_stale_timestamp_rejected` |
-| T14 | Browser tells the server "payment succeeded" | No such endpoint exists. Only the server ↔ gateway exchange can create a Paid order | `checkout.py` (only place that sets `Paid`) | `test_browser_cannot_mark_order_paid` |
-| T15 | Skipping or repeating workflow steps by calling endpoints directly | State machine in config; **P4** checks the current state; the `UPDATE … WHERE status = <old>` re-checks it atomically | `policy_config.yaml: state_machine`, `policy.py::p4_order_state`, `services/orders.py::_transition` | `test_order_workflow_cannot_skip_or_repeat`, `test_failed_order_cannot_be_shipped`, `test_policy_engine.py::test_p4_*` |
-| T16 | CSRF: another site makes the browser submit a checkout | Flask-WTF CSRF token on every web POST; `SameSite=Lax`; API accepts Bearer tokens only (cookies ignored) | `app/__init__.py (csrf.exempt(api_bp))`, `authz.py::get_current_actor`, templates | `test_csrf_token_required_on_web_forms`, `test_api_ignores_session_cookie` |
-| T17 | SQL injection | SQLAlchemy ORM with bound parameters only; LIKE wildcards escaped in search | `services/products.py::search_published` | `test_sql_injection_in_search_is_harmless` |
-| T18 | Stored / reflected XSS | Jinja2 auto-escaping; cart script uses `textContent` only; strict CSP (`script-src 'self'`, no inline scripts) | `templates/`, `static/cart.js`, `app/__init__.py::_register_security_headers` | `test_stored_xss_is_escaped`, `test_security_headers` |
-| T19 | Client-supplied attributes used in access decisions (e.g. `seller_id=…`) | Subject attributes from the DB user / server session; resource attributes from the DB object loaded by ID | `policy.py::subject_from_user`, `::resource_from`, `authz.py::policy_required` | `test_p3_user_cannot_buy_own_product`, `test_registration_creates_buyer_only` |
+The policy reads roles and resource attributes from current stored records. It checks the role matrix before applying rules that depend on ownership, verification or state. A buyer who is also a seller receives the higher role permission for a given action, and every required condition must still permit it. Unknown actions and failed policy evaluation are denied. Startup checks that marketplace routes have known policy actions.
 
-### 5.3 Repudiation
+### Sign-in and account lifecycle
 
-| ID | Threat | Mitigation | Code | Test |
-|---|---|---|---|---|
-| R1 | User denies an action / no trace of an attack | JSON audit log: logins and failures, **every** authorization decision with the deciding policy, every payment and order transition, all admin and finance operations, security alerts | `app/audit.py`, calls in `authz.py`, `checkout.py`, `orders.py`, `accounts.py`, `coupons.py` | `test_web_security.py::test_required_events_are_logged` |
-| R2 | Log forging (newlines in input) or secrets in logs | Control characters stripped; values truncated; passwords/tokens never logged | `audit.py::_clean` | `test_required_events_are_logged` (checks password absent) |
+Each installation generates its own initial credentials. The provisioning job replaces recognized legacy demo passwords and revokes their existing sessions. The initial Admin must replace both email and password before privileged actions. Passwords use Argon2id. Browser sessions and API tokens expire after two hours, and suspension or password changes revoke current access. Browser logout revokes the current server-side session. API logout revokes the current token.
 
-### 5.4 Information disclosure
+### Where the role decision becomes specific
 
-| ID | Threat | Mitigation | Code | Test |
-|---|---|---|---|---|
-| I1 | Reading another buyer's order (IDOR) | **P1** ownership; random UUID order IDs | `policy.py::p1_ownership`, `models.py::Order.public_id` | `test_buyer_cannot_view_another_buyers_order`, `test_policy_engine.py::test_p1_*` |
-| I2 | Draft products visible or buyable | Catalog, product page and API return Published only; checkout rejects non-Published | `products.py::search_published`, `::get_published_or_404`, `checkout.py::build_quote` | `test_draft_product_not_visible_or_buyable` |
-| I3 | Password database leak | Argon2id (memory-hard), automatic rehash | `accounts.py` | `test_passwords_are_hashed_with_argon2` |
-| I4 | Secrets in the repository / shared between services | Random secrets generated on first start into a private volume; per-service file permissions (gateway cannot read the Flask key); passed as `*_FILE` | `scripts/make_secrets.py`, `docker-compose.yml`, `app/config.py` | manual: `docker compose exec gateway cat /run/mvm-secrets/marketplace/secret_key` → permission denied |
-| I5 | Stack traces / internal errors shown to users | Generic error handlers; no debug mode in production server (gunicorn) | `app/__init__.py::_register_error_handlers` | covered by all negative tests (clean JSON/HTML errors) |
-| I6 | API tokens stolen from the DB | Only SHA-256 of tokens is stored; 2 h expiry; revoked on logout, password change, suspension | `models.py::ApiToken`, `accounts.py::issue_api_token` | `test_default_admin_blocked_until_credentials_changed` (old token dies) |
-| I7 | Clickjacking | `X-Frame-Options: DENY`, `frame-ancestors 'none'` | `app/__init__.py` | `test_security_headers` |
+| Rule | What it protects |
+|---|---|
+| P1 · Ownership | Buyers view their own orders. Sellers edit their own products and ship orders for their own shop. Collection views scope queries to the owner. Pending payment lookup is also scoped to the current buyer. |
+| P2 · Seller verification | Sellers may create drafts. Publishing requires the stored Verified status. |
+| P3 · Self-dealing | A buyer cannot purchase their own product. The policy and checkout service both use stored seller IDs, and the order constraint keeps buyer and seller distinct. |
+| P4 · Order state | A seller can ship a Paid order. Its buyer can confirm delivery after it becomes Shipped. The database update checks the previous state and the owner. |
+| SOD1 · Staff separation | Admin verifies sellers and manages account status. Finance manages coupons and reviews payments. The Admin cannot suspend or reactivate their own account. |
 
-### 5.5 Denial of service
+Evidence anchors: [policy matrix and rules](marketplace/app/security/policy_config.yaml#L21), [policy enforcement](marketplace/app/security/authz.py#L91), [account lifecycle](marketplace/app/services/accounts.py#L71).
 
-| ID | Threat | Mitigation | Code | Test |
-|---|---|---|---|---|
-| D1 | Brute force of logins / coupon codes, checkout flooding, mass registration | Flask-Limiter on login, coupon check (10/min per user), checkout (20/min per user), registration (10/min per IP) | `app/security/ratelimit.py`, routes | `test_login_is_rate_limited`, `test_coupon_check_is_rate_limited` |
-| D2 | Huge requests | `MAX_CONTENT_LENGTH = 64 KB`; field length limits; max 20 cart lines | `config.py`, `checkout.py` | — |
-| D3 | Account lockout abused against a victim | Lockout is short (5 min) and only counts failures; admin can reactivate | `accounts.py` | `test_account_lockout_after_repeated_failures` |
+## Checkout and payment recovery
 
-### 5.6 Elevation of privilege (access control)
+The browser sends product choices, quantities, an address, an optional coupon and one of two simulator labels. The marketplace caps the cart before loading products for the policy and sets every price from stored data. Amounts are integer cents. Percentage discounts round half up, and a coupon cannot discount more than the subtotal.
 
-| ID | Threat | Mitigation | Code | Test |
-|---|---|---|---|---|
-| E1 | A route without an authorization check | Every view has `@policy_required`; the app **refuses to start** if a route has no policy; `before_request` also denies unregistered routes | `authz.py::enforce_every_route` | `test_access_control.py::test_every_route_goes_through_the_policy_module` |
-| E2 | Vertical escalation (buyer → finance/admin APIs; admin creating coupons; finance verifying sellers) | RBAC matrix: `X` denies without evaluating ABAC | `policy_config.yaml: matrix`, `policy.py` | `test_policy_engine.py::test_rbac_*`, `test_access_control.py::test_finance_and_admin_rbac` |
-| E3 | Seller edits / unpublishes / ships for another seller | **P1** ownership | `policy.py::p1_ownership` | `test_seller_cannot_edit_another_sellers_product`, `test_seller_cannot_ship_another_sellers_order` |
-| E4 | Unverified seller publishes | **P2** on create-as-Published and on publish | `policy.py::p2_seller_verification` | `test_unverified_seller_drafts_only_until_verified`, `test_policy_engine.py::test_p2_*` |
-| E5 | Self-dealing (buying own products to fake sales or farm coupons) | **P3** with seller IDs read from the DB; also re-checked in the service; DB `CHECK (buyer_id <> seller_id)` | `policy.py::p3_no_self_dealing`, `checkout.py::build_quote` | `test_p3_user_cannot_buy_own_product`, `test_policy_engine.py::test_p3_*` |
-| E6 | Mass assignment at registration (`roles=["admin"]`) | Registration always creates a Buyer; staff accounts only from the seed script | `accounts.py::register_buyer` | `test_registration_creates_buyer_only` |
-| E7 | Separation-of-duties violations | Admin/Finance cannot hold Buyer/Seller roles (`User.add_role`); staff cannot apply as seller (matrix); **SOD1**: admin cannot suspend/reactivate themselves; no role-change endpoint exists | `models.py::User.add_role`, `policy.py::sod1_not_self` | `test_staff_roles_cannot_be_buyer_or_seller`, `test_admin_cannot_suspend_self` |
-| E8 | Policy engine error grants access | Any exception → **FAIL-CLOSED** deny; unknown action → DEFAULT-DENY; malformed config → app does not start | `policy.py::decide`, `::_validate` | `test_fail_closed_on_policy_error`, `test_default_deny_unknown_action`, `test_invalid_config_refuses_to_load` |
-| E9 | Conflicting policies | Deny overrides: any DENY wins; all listed policies must PERMIT | `policy.py::_decide` | `test_deny_overrides_when_one_policy_denies`, `test_default_deny_when_no_policy_permits` |
-| E10 | Container breakout impact | Non-root users (uid 10001 / 10002), read-only root FS, `no-new-privileges`, gateway not published to the host | `Dockerfile`s, `docker-compose.yml` | manual |
+| Stage | Integrity rule |
+|---|---|
+| Reserve | A short transaction saves the payment instruction and reserves stock and any coupon. Conditional updates check stock, publication status, revision and remaining coupon capacity. A unique redemption record enforces one use per buyer. |
+| Request | The marketplace releases its write transaction before calling the gateway. The request HMAC covers the timestamp, method, path and body digest. The gateway authenticates the caller, validates the fields, and records one charge per key. |
+| Verify | The marketplace validates the gateway’s TLS identity and the receipt’s HMAC and timestamp. It compares the merchant, idempotency key, amount, currency and the fingerprint of the original instruction, including the simulator label. |
+| Settle | A verified approval with an unused charge ID keeps the reservation and creates a Paid order. A verified decline releases the reservation and records a Failed order. An uncertain reply leaves the buyer’s payment pending. |
+| Recover | The worker resends the same saved instruction and key. The gateway returns the stored decision for a matching request. The order, payment, reservation disposition and audit entries settle together in the marketplace database. |
 
----
+### Fulfillment
 
-## 6. Requirement → control traceability
+Pending payments are visible to the submitting buyer. A Paid order can move to Shipped when its seller enters tracking information. Its buyer can then confirm delivery. Failed orders are terminal.
 
-| Project requirement | Control (threat IDs) | Main code | Tests |
+Evidence anchors: [checkout and recovery](marketplace/app/services/checkout.py#L281), [gateway ledger](gateway/gateway_app.py#L60), [receipt checks](marketplace/app/gateway_client.py#L84), [fulfillment transitions](marketplace/app/services/orders.py#L18).
+
+## STRIDE · Spoofing and tampering
+
+STRIDE asks what could happen if a control failed or an attacker crossed a trust boundary. Each scenario describes the attempted action, the defense in this repository and what determines the remaining risk. The ratings use the course deployment assumptions.
+
+### TM-001 · Spoofing / Staff impersonation
+
+**Scenario (F1–F2, F7).** A visitor tries to take over a staff account using a reused password or stolen session material. Admin access could change account status or seller verification. Finance access could expose payment records or create coupons.
+
+**Defense.** Initial passwords are unique, the Admin has a first-login guard, and Argon2id, shared failed-attempt limits, short lockout and revocation protect sign-in. HTTPS and bounded sessions reduce credential exposure. **Residual: Low likelihood, High impact.** Taking over staff still requires usable credentials or session material.
+
+### TM-002 · Spoofing and tampering / False payment decision
+
+**Scenario (F3).** A party that can interfere with payment traffic tries to substitute an approval, reuse a stale receipt or reuse a real receipt for a different instruction. A false Paid order could trigger fulfillment.
+
+**Defense.** Verified TLS, separate HMAC keys and timestamp checks establish the payment channel and message integrity. The receipt also binds the exact instruction, and the marketplace rejects repeated charge IDs. **Residual: Low likelihood, High impact.** Trusted keys, valid certificates and consistent clocks are necessary for these controls.
+
+### TM-003 · Tampering / Prices, coupons and inventory
+
+**Scenario (F1, F5).** A buyer tries to influence the amount due or competes for the last item or coupon redemption. An incorrect decision could produce an underpayment or oversell.
+
+**Defense.** The server calculates the quote from database records. It bounds inputs, caps discounts and reserves stock and coupons conditionally, with a unique coupon redemption per buyer. **Residual: Low likelihood, High impact.** These guarantees rely on the reservation transaction and database constraints remaining intact.
+
+### TM-004 · Tampering / Duplicate or unmatched payment
+
+**Scenario (F1, F3, F5–F6).** A buyer repeats checkout, or the marketplace loses a reply after the gateway records a charge. The same intent could otherwise produce two charges or an unlinked charge.
+
+**Defense.** The stored instruction and buyer-scoped key survive restart. Gateway retries return the original decision. The marketplace rejects a changed request using the same key and links one charge ID to one order. **Residual: Low likelihood, High impact.** Recovery depends on keeping both ledgers and restoring connectivity between them.
+
+## STRIDE · Repudiation and disclosure
+
+### TM-005 · Repudiation / Disputed staff action or order transition
+
+**Scenario (F5, F8).** A user disputes a payment, shipment or staff change after the fact. Without correlated evidence, an operator could struggle to establish who acted and what changed.
+
+**Defense.** JSON events carry actor, action, decision and correlation identifiers where available. Selected payment, fulfillment and staff events are saved with the business transaction. Docker’s host-managed stream gives the operator a separate copy. **Residual: Low likelihood, Medium impact.** Investigations depend on keeping relevant records through the expected review window.
+
+### TM-012 · Repudiation / Misleading or sensitive log content
+
+**Scenario (F1–F2, F8).** Someone tries to make user-controlled request data resemble an audit event, obscure attribution or place sensitive values in an audit trail.
+
+**Defense.** Logs use structured records, normalized text fields and server-generated request IDs. Request paths use route patterns. Business events name the actor and relevant order or charge without recording passwords, bearer tokens or signing keys. **Residual: Low likelihood, Medium impact.** New event fields need the same handling and redaction discipline.
+
+### TM-006 · Information disclosure / Cross-account records
+
+**Scenario (F1–F2, F5).** A buyer or seller asks the marketplace for someone else’s order, address, draft or pending payment. An unauthorized disclosure could expose private commerce data.
+
+**Defense.** Ownership rules, owner-scoped queries, UUID order IDs and published-only catalog filtering limit access. Staff payment listings require the Finance role and paginate older results. TLS protects data in transit, and sensitive pages use a no-store cache policy. **Residual: Low likelihood, High impact.** New lookup and collection routes must preserve owner and role scoping.
+
+### TM-007 · Information disclosure / Volume and key access
+
+**Scenario (F7, B4–B5).** A party with access to service files or backups targets accounts, private records or keys. Access to a signing key could enable impersonation of its role in the protocol.
+
+**Defense.** Separate volumes, non-root services, read-only runtime secret mounts and scoped file permissions limit service access. Passwords and bearer tokens are stored as digests, and coordinated rotation replaces signing keys. **Residual: Low likelihood, High impact.** Host, backup and volume protection remain operator responsibilities.
+
+## STRIDE · Availability and privilege
+
+### TM-008 · Denial of service / Exhausting sign-in or checkout
+
+**Scenario (F1–F2, F4–F5).** A visitor concentrates requests on expensive sign-in or registration, or a buyer repeatedly requests quotes and checkout. High load can exhaust application threads or increase SQLite write contention.
+
+**Defense.** Shared sign-in quotas, bounded login hash concurrency, body and cart size limits, and per-user quote and checkout budgets limit work. Read transactions use WAL without reserving a write lock. Long database waits return a retryable response. **Residual: Medium likelihood, Medium impact.** Simultaneous load can still degrade a single-host deployment.
+
+### TM-011 · Denial of service / Dependency interruption
+
+**Scenario (F3–F4, F6).** A gateway or Redis outage interrupts checkout or a rate-limited operation. Pending payments may keep stock reserved until the gateway responds.
+
+**Defense.** Private networks isolate both dependencies. The gateway call has timeouts and runs outside the marketplace write transaction. Durable reservations support recovery, while Redis persists shared counters and has conservative client timeouts. **Residual: Medium likelihood, Medium impact.** Sustained dependency downtime delays confirmations and limits affected operations.
+
+### TM-009 · Elevation of privilege / Role or workflow bypass
+
+**Scenario (F1–F2, F5, F7).** A buyer, seller or staff member attempts to act outside their role, publish before verification or move an order to a state they do not control.
+
+**Defense.** Registration assigns Buyer, staff roles are separate, and central policy checks ownership, verification and state. Policy errors fail closed. Fulfillment changes recheck owner and prior state in the database. **Residual: Low likelihood, High impact.** Correct action mapping and protected policy configuration are essential.
+
+### TM-010 · Tampering and disclosure / Browser or query injection
+
+**Scenario (F1–F2, F5).** A client sends untrusted text that could be interpreted as code or a query, or another site attempts a browser action using an existing session. Successful execution could change account data or disclose records.
+
+**Defense.** Templates escape text, cart scripts use text nodes, and the content policy restricts scripts and framing. Browser writes require CSRF validation. API identity uses explicit bearer credentials, and catalog queries bind data values. **Residual: Low likelihood, High impact.** New templates, query builders and write routes must maintain the same protections.
+
+## Risk assessment and operations
+
+The ratings describe the hardened course deployment. Likelihood is Low when an attack needs privileged access, credential theft or failure of a specific control. Medium covers plausible workload or dependency events. High describes an attack reachable through normal use with few barriers. Impact is High for unauthorized staff control, incorrect payments or disclosure of sensitive records. Medium covers temporary disruption or weaker attribution. Low covers a localized effect on public information or convenience.
+
+| Likelihood / impact | Low impact | Medium impact | High impact |
 |---|---|---|---|
-| Server-side calculation | T1 | `checkout.py::build_quote` | `test_client_price_and_total_fields_are_ignored` |
-| Valid inputs (positive qty ≤ stock, no negative amounts) | T2, T3 | `checkout.py::parse_items`, `money.py` | `test_invalid_quantities_rejected`, `test_negative_price_rejected_for_products` |
-| Money as integer cents, half-up rounding | T4, T5 | `money.py`, `models.py` | `test_percentage_rounds_half_up`, `test_discount_never_exceeds_total` |
-| Atomic checkout, no double sale / coupon use | T8, T9 | `checkout.py::checkout`, `extensions.py` | race tests, `test_declined_payment_changes_nothing` |
-| No double charging, one order per charge ID | T10, T11 | `checkout.py`, gateway | idempotency tests, `test_charge_id_attached_to_one_order_only` |
-| Payment verification (signature, amount, currency) | S6, T12, T13, T14 | `gateway_client.py` | `test_payment_integrity.py` |
-| Workflow / state machine | T15 | `orders.py`, `policy.py::p4_order_state` | `test_order_workflow_cannot_skip_or_repeat` |
-| Rate limits on login, coupon validation, checkout | S1, D1 | `ratelimit.py` | `test_login_is_rate_limited`, `test_coupon_check_is_rate_limited` |
-| RBAC check first, X denies without ABAC | E2 | `policy.py::_decide` | `test_rbac_x_denies_and_skips_abac` |
-| ABAC P1–P4 | I1, E3, E4, E5, T15 | `policy.py` | `test_policy_engine.py` (allow + deny for each) |
-| Default deny, deny overrides, fail closed | E8, E9 | `policy.py` | `test_default_deny_*`, `test_deny_overrides_*`, `test_fail_closed_on_policy_error` |
-| Attributes from DB / session only | T19 | `policy.py::subject_from_user`, `resource_from` | `test_p3_user_cannot_buy_own_product` |
-| One central module, every route (incl. public) | E1 | `authz.py` | `test_every_route_goes_through_the_policy_module` |
-| Matrix and policy assignment in config | E2 | `policy_config.yaml` | `test_matrix_change_needs_no_code_change` |
-| Default admin must change email + password | S3 | `policy.py (SYS-FIRST-LOGIN)` | `test_default_admin_blocked_until_credentials_changed` |
-| Suspension ends sessions immediately | S5 | `session_version` | `test_suspension_kills_existing_sessions_immediately` |
-| Separation of duties | E7 | `User.add_role`, `SOD1` | `test_staff_roles_cannot_be_buyer_or_seller`, `test_admin_cannot_suspend_self` |
-| Logging of logins, authz decisions, payments, state changes, admin ops | R1 | `audit.py` | `test_required_events_are_logged` |
-| OpenAPI for every endpoint | — | `openapi.yaml` | `test_openapi_documents_every_endpoint` |
+| Low likelihood | Low | Low | Medium |
+| Medium likelihood | Low | Medium | High |
+| High likelihood | Medium | High | Critical |
 
-## 7. Securing the marketplace ↔ gateway channel (design choice)
+### What matters most in operation
 
-We followed the pattern used by real payment providers:
-
-1. **Message authentication with HMAC-SHA256 and a signed timestamp.** Stripe signs `"{timestamp}.{body}"` with a shared secret and
-   its libraries reject messages older than 5 minutes; the OWASP Webhook Security Cheat Sheet recommends an authenticated timestamp with a tolerance window
-   against replay. We sign **both directions** with **two different keys**, so a captured request signature can never be used as a response
-   signature, and we compare signatures in constant time.
-2. **Idempotency keys.** Stripe saves the result of the first request for a given idempotency key and returns it for retries, so the
-   customer is charged only once; a key reused with different parameters is a conflict (409). Our gateway does the same, and also stores a
-   fingerprint of the request to detect a key reused with a different amount.
-3. **Never trust the browser.** The browser never sees the gateway. The server computes the amount, sends it, and checks that the signed
-   answer repeats the same amount, currency, merchant and idempotency key before an order becomes Paid.
-4. **Network isolation.** The gateway is on an internal Docker network with no published port.
-
-**In production** we would add TLS (mutual TLS between the two services), key rotation (accept two keys during rotation), and asymmetric
-signatures (e.g. Ed25519) so the marketplace only holds the gateway's public key.
-
-References: Stripe API docs — Idempotent requests (docs.stripe.com/api/idempotent_requests); Stripe engineering blog — "Designing robust and
-predictable APIs with idempotency"; Stripe docs — Webhooks, signature verification and replay protection (docs.stripe.com/webhooks);
-OWASP Webhook Security Cheat Sheet (cheatsheetseries.owasp.org).
-
-## 8. Assumptions and residual risks
-
-| Item | Status / what we would do in production |
+| Priority | Scenarios and actions |
 |---|---|
-| HTTP, not HTTPS, in the local demo | Put a TLS reverse proxy in front, set `COOKIE_SECURE=1` (enables `Secure` cookies and HSTS) |
-| SQLite (single writer) | Fine for the project and makes checkouts strictly serial. In production use PostgreSQL; the conditional `UPDATE`s already work there |
-| Rate-limit counters in memory (one gunicorn worker) | Reset on restart; use Redis storage for several workers/servers |
-| Seeded demo passwords are in the README | Required by the brief; the admin must change on first login; change the others before any real use |
-| No MFA, no email verification | Out of scope; would be added for Admin and Finance first |
-| Gateway timeouts / network failures | Out of scope (per the brief); a failed call is recorded as a Failed order and nothing is reserved |
-| Test card labels instead of real card data | No PCI data is stored; card label is not persisted in the marketplace |
+| Medium · Identity, integrity and privacy | TM-001–004, TM-006–007, TM-009–010. Review unexpected staff logins, ownership denials, gateway rejections and mismatched charge IDs. Rotate signing keys as a coordinated change. |
+| Medium · Service availability | TM-008 and TM-011. Track rate-limited requests, database busy responses, dependency health and the age of pending payments. Recover against the original ledger and preserve the original payment keys. |
+| Low · Evidence handling | TM-005 and TM-012. Keep the host log stream available and preserve event and business record linkage through the review window. |
+
+Public exposure, higher traffic, real payment processing or a change in who controls the host calls for a fresh rating. For a shared deployment, use operator-managed encryption for storage and backups, arrange durable audit retention, and assess stronger staff authentication. The Compose configuration provides the local HTTPS deployment. These deployment controls depend on the host and its operator.
+
+## Control traceability
+
+The source paths below show where each control is implemented. The threat IDs link the controls to their scenarios.
+
+| Control area | Threats and implementation |
+|---|---|
+| Staff bootstrap and credential lifecycle | TM-001, TM-007. [Secret initializer](scripts/make_secrets.py#L80), [account seed and upgrade](marketplace/seed.py#L95), [sign-in and revocation](marketplace/app/services/accounts.py#L71). |
+| Role and ownership checks | TM-006, TM-009. [Role matrix](marketplace/app/security/policy_config.yaml#L21), [policy decisions](marketplace/app/security/policy.py#L146), [route guard](marketplace/app/security/authz.py#L91), [owner-scoped web routes](marketplace/app/web/routes.py#L228). |
+| Trustworthy prices and stock | TM-003, TM-004. [Quote and reservations](marketplace/app/services/checkout.py#L167), [coupon eligibility](marketplace/app/services/coupons.py#L35), [order constraints](marketplace/app/models.py#L186). |
+| Payment authenticity and recovery | TM-002, TM-004, TM-011. [Gateway signature and ledger](gateway/gateway_app.py#L60), [receipt validation](marketplace/app/gateway_client.py#L84), [recovery worker](marketplace/wsgi.py#L10). |
+| Browser and request handling | TM-006, TM-008, TM-010. [Security headers and CSRF](marketplace/app/__init__.py#L84), [request and rate limits](marketplace/app/config.py#L57), [catalog query isolation](marketplace/app/services/products.py#L82), [cart rendering](marketplace/app/static/cart.js). |
+| Evidence and deployment | TM-005, TM-007, TM-011, TM-012. [Audit recording](marketplace/app/audit.py#L68), [fulfillment updates](marketplace/app/services/orders.py#L18), [service isolation and log retention](docker-compose.yml#L4), [host operations](README.md). |
+
+### Modeling references
+
+Microsoft’s Threat Modeling Tool uses STRIDE to classify threats against system components and their data flows. The model also draws on Stripe’s published patterns for signed timestamps and retrying a request with an idempotency key.
+
+- [Microsoft Learn · Threat Modeling Tool threats](https://learn.microsoft.com/en-us/azure/security/develop/threat-modeling-tool-threats)
+- [Stripe · Receive Stripe events in your webhook endpoint](https://docs.stripe.com/webhooks)
+- [Stripe · Idempotent requests](https://docs.stripe.com/api/idempotent_requests)

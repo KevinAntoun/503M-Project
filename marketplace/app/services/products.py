@@ -4,7 +4,7 @@ from sqlalchemy import or_, update
 
 from ..audit import audit
 from ..extensions import db
-from ..models import PRODUCT_DRAFT, PRODUCT_PUBLISHED, Product, User
+from ..models import PRODUCT_DRAFT, PRODUCT_PUBLISHED, CheckoutReservation, Product, User
 from ..money import MoneyError, parse_amount_to_cents
 from .errors import ServiceError
 from .pagination import parse_cursor
@@ -57,6 +57,8 @@ def update_product(product: Product, name, description, price, stock, revision) 
     if revision != product.updated_at.isoformat():
         raise ServiceError(stale, 409)
     name, description, price_cents, stock = _validate_fields(name, description, price, stock)
+    if stock != product.stock and CheckoutReservation.query.filter_by(product_id=product.id).first():
+        raise ServiceError("Stock can be edited after the pending payment is verified.", 409)
     result = db.session.execute(
         update(Product)
         .where(Product.id == product.id, Product.updated_at == product.updated_at)

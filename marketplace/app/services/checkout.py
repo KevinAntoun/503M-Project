@@ -5,31 +5,25 @@ What the client may send:   product IDs, quantities, shipping address,
                             idempotency key.
 Everything else (prices, discounts, totals) comes from the database.
 
-Atomicity (see `checkout`):
-  BEGIN (write lock on SQLite)          <- one checkout at a time
-    SAVEPOINT
-      UPDATE product SET stock = stock - q WHERE id = ? AND stock >= q
-      UPDATE coupon  SET used_count = used_count + 1 WHERE used_count < max_uses ...
-      INSERT coupon_redemption (UNIQUE coupon_id, buyer_id)
-      -> call gateway, verify signed answer
-    approved & verified : RELEASE SAVEPOINT, insert Paid order, COMMIT
-    otherwise           : ROLLBACK TO SAVEPOINT (stock/coupon untouched),
-                          insert Failed order, COMMIT
+Persist the reservation and exact payment instruction before contacting the
+gateway. A second transaction records a verified result and either keeps or
+releases the reservation. Retries use the same gateway key and instruction.
 """
 import hashlib
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import timedelta
 
 from flask import current_app
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from .. import gateway_client
-from ..audit import audit
+from ..audit import audit, commit_with_audit
 from ..extensions import db
-from ..models import (ORDER_FAILED, ORDER_PAID, PRODUCT_PUBLISHED, Coupon, CouponRedemption, Order, OrderItem,
-                      Payment, Product, User, utcnow)
+from ..models import (ORDER_FAILED, ORDER_PAID, PRODUCT_PUBLISHED, CheckoutAttempt, CheckoutReservation, Coupon,
+                      CouponRedemption, Order, OrderItem, Payment, Product, User, utcnow)
 from ..money import format_cents
 from .coupons import discount_for, find_usable_coupon, normalize_code
 from .errors import ServiceError
@@ -37,8 +31,9 @@ from .products import MAX_STOCK
 
 MAX_LINES = 20
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-CARD_RE = re.compile(r"^[A-Z0-9\-]{1,32}$")
+SIMULATOR_LABELS = {"TEST-APPROVE", "TEST-DECLINE"}
 CURRENCY = "USD"
+RETRY_DELAY = timedelta(seconds=30)
 
 
 @dataclass
@@ -141,7 +136,7 @@ def parse_checkout_request(product_ids, quantities, shipping_address, coupon_cod
     address = " ".join(shipping_address.split())
     if not 5 <= len(address) <= 300 or any(not ch.isprintable() for ch in address):
         raise ServiceError("Shipping address must be 5 to 300 characters.")
-    if not isinstance(card_label, str) or not CARD_RE.match(card_label.strip()):
+    if not isinstance(card_label, str) or card_label.strip() not in SIMULATOR_LABELS:
         raise ServiceError("Card label is invalid. Use TEST-APPROVE or TEST-DECLINE.")
     return CheckoutRequest(items=items, shipping_address=address, coupon_code=normalize_code(coupon_code),
                            card_label=card_label.strip(), idempotency_key=parse_idempotency_key(idempotency_key))
@@ -155,11 +150,13 @@ def parse_idempotency_key(raw: str | None) -> str:
 
 def load_products_for_policy(product_ids: list) -> list[Product]:
     """Used by the policy decorator (P3): seller IDs are read from the DB."""
-    ids = []
-    for raw in product_ids or []:
+    if not product_ids or len(product_ids) > MAX_LINES:
+        return []  # The route returns its normal cart validation error.
+    ids = set()
+    for raw in product_ids:
         text = str(raw).strip()
         if re.fullmatch(r"\d{1,9}", text):
-            ids.append(int(text))
+            ids.add(int(text))
     if not ids:
         return []
     return Product.query.filter(Product.id.in_(ids)).all()
@@ -199,31 +196,119 @@ def build_quote(buyer: User, items: list[tuple[int, int]], coupon_code: str | No
 
 # --- checkout ----------------------------------------------------------------
 
-def _record_order(buyer, req, quote, status, charge_id, failure_reason, coupon_applied) -> Order:
-    order = Order(
-        buyer_id=buyer.id, seller_id=quote.seller_id, status=status,
+def _reserve(buyer: User, req: CheckoutRequest, quote: Quote) -> CheckoutAttempt:
+    now = utcnow()
+    attempt = CheckoutAttempt(
+        buyer_id=buyer.id, seller_id=quote.seller_id, coupon_id=quote.coupon.id if quote.coupon else None,
+        idempotency_key=req.idempotency_key, request_fingerprint=req.fingerprint,
+        shipping_address=req.shipping_address, card_label=req.card_label,
+        merchant_id=current_app.config["GATEWAY_MERCHANT_ID"], currency=CURRENCY,
         subtotal_cents=quote.subtotal_cents, discount_cents=quote.discount_cents, total_cents=quote.total_cents,
-        currency=CURRENCY, coupon_id=quote.coupon.id if (quote.coupon and coupon_applied) else None,
-        shipping_address=req.shipping_address, idempotency_key=req.idempotency_key,
-        request_fingerprint=req.fingerprint, charge_id=charge_id, failure_reason=failure_reason,
+        next_retry_at=now + RETRY_DELAY,
     )
-    for ln in quote.lines:
-        order.items.append(OrderItem(product_id=ln.product.id, product_name=ln.product.name,
-                                     unit_price_cents=ln.product.price_cents, quantity=ln.quantity,
-                                     line_total_cents=ln.line_total))
+    for line in quote.lines:
+        product = line.product
+        updated = db.session.execute(
+            update(Product)
+            .where(Product.id == product.id, Product.stock >= line.quantity,
+                   Product.status == PRODUCT_PUBLISHED, Product.updated_at == product.updated_at)
+            .values(stock=Product.stock - line.quantity)
+            .execution_options(synchronize_session=False)
+        )
+        if updated.rowcount != 1:
+            raise ServiceError(f"'{product.name}' changed during checkout. Check your cart again.", 409)
+        attempt.lines.append(CheckoutReservation(
+            product_id=product.id, product_name=product.name, unit_price_cents=product.price_cents,
+            quantity=line.quantity, line_total_cents=line.line_total,
+        ))
+    if attempt.coupon_id is not None:
+        updated = db.session.execute(
+            update(Coupon)
+            .where(Coupon.id == attempt.coupon_id, Coupon.used_count < Coupon.max_uses,
+                   Coupon.valid_from <= now, Coupon.valid_until >= now)
+            .values(used_count=Coupon.used_count + 1)
+            .execution_options(synchronize_session=False)
+        )
+        if updated.rowcount != 1:
+            raise ServiceError("This coupon cannot be applied.", 409)
+        db.session.add(CouponRedemption(coupon_id=attempt.coupon_id, buyer_id=buyer.id))
+    db.session.add(attempt)
+    db.session.flush()
+    return attempt
+
+
+def _record_order(attempt: CheckoutAttempt, result: gateway_client.ChargeResult) -> Order:
+    paid = result.approved
+    order = Order(
+        public_id=attempt.public_id, buyer_id=attempt.buyer_id, seller_id=attempt.seller_id,
+        status=ORDER_PAID if paid else ORDER_FAILED, subtotal_cents=attempt.subtotal_cents,
+        discount_cents=attempt.discount_cents, total_cents=attempt.total_cents, currency=attempt.currency,
+        coupon_id=attempt.coupon_id if paid else None, shipping_address=attempt.shipping_address,
+        idempotency_key=attempt.idempotency_key, request_fingerprint=attempt.request_fingerprint,
+        charge_id=result.charge_id, failure_reason=None if paid else result.detail[:120],
+    )
+    for line in attempt.lines:
+        order.items.append(OrderItem(product_id=line.product_id, product_name=line.product_name,
+                                     unit_price_cents=line.unit_price_cents, quantity=line.quantity,
+                                     line_total_cents=line.line_total_cents))
+        if not paid:
+            db.session.execute(update(Product).where(Product.id == line.product_id)
+                               .values(stock=Product.stock + line.quantity))
     db.session.add(order)
     db.session.flush()
+    if attempt.coupon_id is not None:
+        redemption = CouponRedemption.query.filter_by(coupon_id=attempt.coupon_id, buyer_id=attempt.buyer_id).one()
+        if paid:
+            redemption.order_id = order.id
+        else:
+            db.session.execute(update(Coupon).where(Coupon.id == attempt.coupon_id)
+                               .values(used_count=Coupon.used_count - 1))
+            db.session.delete(redemption)
+    db.session.add(Payment(order_id=order.id, charge_id=result.charge_id, status=result.status,
+                           amount_cents=order.total_cents, currency=order.currency,
+                           signature_valid=result.verified, detail=result.detail))
+    db.session.delete(attempt)
+    commit_with_audit(
+        ("payment.charge", dict(order=order.public_id, status=result.status, amount_cents=order.total_cents,
+                                currency=order.currency, charge_id=result.charge_id, verified=result.verified,
+                                detail=result.detail)),
+        ("order.state_change", dict(order=order.public_id, from_state="Checkout", to_state=order.status,
+                                    trigger=f"gateway.{result.status.lower()}", buyer_id=order.buyer_id)),
+    )
     return order
 
 
-def _charge_id_already_used(charge_id: str) -> bool:
-    return (Order.query.filter_by(charge_id=charge_id).first() is not None
-            or Payment.query.filter_by(charge_id=charge_id).first() is not None)
+def resolve_attempt(attempt_id: str) -> Order | CheckoutAttempt:
+    attempt = db.session.get(CheckoutAttempt, attempt_id)
+    if attempt is None:
+        return Order.query.filter_by(public_id=attempt_id).one()
+    charge_args = (attempt.card_label, attempt.total_cents, attempt.currency,
+                   f"mkt-{attempt.buyer_id}-{attempt.idempotency_key}", attempt.merchant_id)
+    db.session.commit()  # No marketplace transaction spans network I/O.
+    result = gateway_client.charge(*charge_args)
+
+    attempt = db.session.get(CheckoutAttempt, attempt_id, with_for_update=True)
+    if attempt is None:  # Another request or the worker has already finalized this attempt.
+        return Order.query.filter_by(public_id=attempt_id).one()
+    if result.status == "Rejected":
+        changed = attempt.last_issue != result.detail
+        attempt.last_issue = result.detail
+        attempt.next_retry_at = utcnow() + RETRY_DELAY
+        if changed:
+            commit_with_audit(("security.alert", dict(kind="gateway_response_rejected", attempt=attempt.public_id,
+                                                      buyer_id=attempt.buyer_id, detail=result.detail)))
+        else:
+            db.session.commit()
+        return attempt
+    if (Order.query.filter_by(charge_id=result.charge_id).first() is not None
+            or Payment.query.filter_by(charge_id=result.charge_id).first() is not None):
+        audit("security.alert", kind="charge_id_reuse", buyer_id=attempt.buyer_id, charge_id=result.charge_id)
+        result = gateway_client.ChargeResult(False, True, None, "Rejected", "charge id already used")
+    return _record_order(attempt, result)
 
 
-def checkout(buyer: User, req: CheckoutRequest, quoted_fingerprint: str | None = None) -> tuple[Order, bool]:
-    """Returns (order, replayed). replayed=True when the idempotency key was
-    already used for the very same request (no second charge)."""
+def checkout(buyer: User, req: CheckoutRequest, quoted_fingerprint: str | None = None
+             ) -> tuple[Order | CheckoutAttempt, bool]:
     existing = Order.query.filter_by(buyer_id=buyer.id, idempotency_key=req.idempotency_key).first()
     if existing is not None:
         if existing.request_fingerprint != req.fingerprint:
@@ -232,85 +317,34 @@ def checkout(buyer: User, req: CheckoutRequest, quoted_fingerprint: str | None =
         audit("checkout.idempotent_replay", buyer_id=buyer.id, order=existing.public_id)
         return existing, True
 
+    pending = CheckoutAttempt.query.filter_by(buyer_id=buyer.id).first()
+    if pending is not None:
+        if pending.idempotency_key != req.idempotency_key or pending.request_fingerprint != req.fingerprint:
+            raise ServiceError("Your previous checkout is still being verified.", 409)
+        return pending, True
+
     quote = build_quote(buyer, req.items, req.coupon_code)
     if quoted_fingerprint is not None and quote.fingerprint() != quoted_fingerprint:
         raise ServiceError("Your cart or prices changed. Check the updated total before paying.", 409)
-    now = utcnow()
-
-    savepoint = db.session.begin_nested()
     try:
-        # Reserve stock atomically. If another checkout took the last item,
-        # this UPDATE matches 0 rows and we stop before charging anything.
-        for ln in quote.lines:
-            res = db.session.execute(
-                update(Product)
-                .where(Product.id == ln.product.id, Product.stock >= ln.quantity,
-                       Product.status == PRODUCT_PUBLISHED, Product.updated_at == ln.product.updated_at)
-                .values(stock=Product.stock - ln.quantity)
-                .execution_options(synchronize_session=False)
-            )
-            if res.rowcount != 1:
-                raise ServiceError(f"'{ln.product.name}' changed during checkout. Check your cart again.", 409)
-        if quote.coupon is not None:
-            res = db.session.execute(
-                update(Coupon)
-                .where(Coupon.id == quote.coupon.id, Coupon.used_count < Coupon.max_uses,
-                       Coupon.valid_from <= now, Coupon.valid_until >= now)
-                .values(used_count=Coupon.used_count + 1)
-                .execution_options(synchronize_session=False)
-            )
-            if res.rowcount != 1:
-                raise ServiceError("This coupon cannot be applied.", 409)
-            redemption = CouponRedemption(coupon_id=quote.coupon.id, buyer_id=buyer.id)
-            db.session.add(redemption)
+        attempt = _reserve(buyer, req, quote)
+        attempt_id = attempt.public_id
+        commit_with_audit(("checkout.reserved", dict(attempt=attempt_id, buyer_id=buyer.id,
+                                                      amount_cents=attempt.total_cents, currency=attempt.currency)))
+    except (IntegrityError, ServiceError):
+        db.session.rollback()
+        raise
+    return resolve_attempt(attempt_id), False
+
+
+def recover_pending(app):
+    with app.app_context(), db.engine.connect().execution_options(mvm_read_only=True) as conn:
+        due = conn.scalars(select(CheckoutAttempt.public_id).where(CheckoutAttempt.next_retry_at <= utcnow())
+                           .order_by(CheckoutAttempt.next_retry_at).limit(10)).all()
+    for attempt_id in due:
+        with app.app_context():
             try:
-                db.session.flush()  # UNIQUE(coupon_id, buyer_id) -> once per buyer
-            except IntegrityError as exc:
-                raise ServiceError("This coupon cannot be applied.", 409) from exc
-        else:
-            redemption = None
-    except ServiceError:
-        savepoint.rollback()
-        db.session.rollback()
-        raise
-
-    gateway_key = f"mkt-{buyer.id}-{req.idempotency_key}"
-    result = gateway_client.charge(req.card_label, quote.total_cents, CURRENCY, gateway_key)
-
-    if result.charge_id is not None and _charge_id_already_used(result.charge_id):
-        audit("security.alert", kind="charge_id_reuse", buyer_id=buyer.id, charge_id=result.charge_id)
-        result = gateway_client.ChargeResult(False, True, None, "Rejected", "charge id already used")
-
-    try:
-        if result.approved:
-            savepoint.commit()  # keep the stock and coupon changes
-            order = _record_order(buyer, req, quote, ORDER_PAID, result.charge_id, None, True)
-            if redemption is not None:
-                redemption.order_id = order.id
-            db.session.add(Payment(order_id=order.id, charge_id=result.charge_id, status="Approved",
-                                   amount_cents=quote.total_cents, currency=CURRENCY, signature_valid=True,
-                                   detail=result.detail))
-        else:
-            savepoint.rollback()  # stock and coupon are unchanged
-            charge_id = result.charge_id if result.status == "Declined" else None
-            order = _record_order(buyer, req, quote, ORDER_FAILED, charge_id, result.detail[:120], False)
-            db.session.add(Payment(order_id=order.id, charge_id=charge_id, status=result.status,
-                                   amount_cents=quote.total_cents, currency=CURRENCY,
-                                   signature_valid=result.verified, detail=result.detail))
-            if not result.verified or result.status == "Rejected":
-                audit("security.alert", kind="gateway_response_rejected", buyer_id=buyer.id, detail=result.detail)
-        db.session.commit()
-    except IntegrityError:
-        # Concurrent duplicate submit with the same idempotency key (other DBs).
-        db.session.rollback()
-        existing = Order.query.filter_by(buyer_id=buyer.id, idempotency_key=req.idempotency_key).first()
-        if existing is not None:
-            return existing, True
-        raise
-
-    audit("payment.charge", order=order.public_id, status=result.status, amount_cents=quote.total_cents,
-          currency=CURRENCY, charge_id=order.charge_id, verified=result.verified, detail=result.detail)
-    audit("order.state_change", order=order.public_id, from_state="Checkout", to_state=order.status,
-          trigger=f"gateway.{result.status.lower()}", buyer_id=buyer.id)
-    current_app.logger.debug("checkout finished %s", order.public_id)
-    return order, False
+                resolve_attempt(attempt_id)
+            except Exception as exc:
+                db.session.rollback()
+                audit("checkout.recovery_error", attempt=attempt_id, kind=type(exc).__name__)

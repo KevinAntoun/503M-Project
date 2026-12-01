@@ -20,9 +20,11 @@ class Config:
         self.SECRET_KEY = _read_secret("MARKETPLACE_SECRET_KEY")
         self.SQLALCHEMY_DATABASE_URI = os.environ.get("DATABASE_URL", "sqlite:////data/marketplace.db")
         self.SQLALCHEMY_TRACK_MODIFICATIONS = False
+        self.SQLALCHEMY_ENGINE_OPTIONS = {"hide_parameters": True}
 
         # Payment gateway
-        self.GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://gateway:6000")
+        self.GATEWAY_URL = os.environ.get("GATEWAY_URL", "https://gateway:6000")
+        self.GATEWAY_CA_FILE = os.environ.get("GATEWAY_CA_FILE")
         self.GATEWAY_MERCHANT_ID = os.environ.get("GATEWAY_MERCHANT_ID", "marketplace-001")
         self.GATEWAY_REQUEST_SECRET = _read_secret("GATEWAY_REQUEST_SECRET").encode()
         self.GATEWAY_RESPONSE_SECRET = _read_secret("GATEWAY_RESPONSE_SECRET").encode()
@@ -36,9 +38,16 @@ class Config:
         self.SESSION_REFRESH_EACH_REQUEST = False
         # Set COOKIE_SECURE=1 when served over HTTPS (production).
         self.SESSION_COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0") == "1"
+        self.HSTS_MAX_AGE = int(os.environ.get("HSTS_MAX_AGE", "0"))
+        if self.HSTS_MAX_AGE < 0:
+            raise RuntimeError("HSTS_MAX_AGE must be non-negative.")
         self.REMEMBER_COOKIE_HTTPONLY = True
-        if hosts := os.environ.get("TRUSTED_HOSTS"):
-            self.TRUSTED_HOSTS = [host.strip() for host in hosts.split(",") if host.strip()]
+        self.REMEMBER_COOKIE_SECURE = self.SESSION_COOKIE_SECURE
+        self.REMEMBER_COOKIE_SAMESITE = "Lax"
+        hosts = os.environ.get("TRUSTED_HOSTS", "localhost,127.0.0.1,[::1]")
+        self.TRUSTED_HOSTS = [host.strip() for host in hosts.split(",") if host.strip()]
+        if not self.TRUSTED_HOSTS:
+            raise RuntimeError("At least one trusted host is required.")
         self.PERMANENT_SESSION_LIFETIME = timedelta(hours=2)
         self.API_TOKEN_LIFETIME = timedelta(hours=2)
 
@@ -47,6 +56,8 @@ class Config:
 
         # Rate limiting (Flask-Limiter)
         self.RATELIMIT_STORAGE_URI = os.environ.get("RATELIMIT_STORAGE_URI", "memory://")
+        if self.RATELIMIT_STORAGE_URI.startswith("redis://"):
+            self.RATELIMIT_STORAGE_OPTIONS = {"socket_connect_timeout": 1, "socket_timeout": 1}
         self.RATELIMIT_ENABLED = True
         # Login limits count FAILED attempts only, so many legitimate users
         # behind one IP (a classroom, the evaluators) are not blocked.
@@ -62,3 +73,5 @@ class Config:
 
         self.LOG_DIR = os.environ.get("LOG_DIR", "/data/logs")
         self.MAX_CONTENT_LENGTH = 64 * 1024  # 64 KB is plenty for any request here
+        self.MAX_FORM_MEMORY_SIZE = 64 * 1024
+        self.MAX_FORM_PARTS = 100

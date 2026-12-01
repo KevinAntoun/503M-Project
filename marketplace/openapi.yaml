@@ -544,21 +544,33 @@ paths:
       security: [{sessionCookie: []}]
       responses:
         "200": {$ref: '#/components/responses/Html'}
+        "302": {description: Redirect to an outstanding payment}
     post:
       tags: [Web - buyer]
       summary: Check out and pay (P3, rate-limited)
       description: |
-        Server calculates the total, reserves stock and coupon in one transaction, charges the gateway,
-        verifies the signed answer, then creates the order as **Paid** or **Failed**.
+        The server persists the total, stock and coupon reservations and payment instruction before
+        contacting the gateway. It creates the order after a verified payment decision.
       security: [{sessionCookie: []}]
       requestBody:
         content:
           application/x-www-form-urlencoded:
             schema: {$ref: '#/components/schemas/CheckoutForm'}
       responses:
-        "302": {description: "Redirect to /orders/{id} (Paid or Failed) or back to /checkout with an error"}
+        "302": {description: Redirect to the order, pending payment status or checkout form}
         "403": {$ref: '#/components/responses/Forbidden'}
         "429": {$ref: '#/components/responses/TooMany'}
+  /checkout/pending/{attempt_id}:
+    get:
+      tags: [Web - buyer]
+      summary: Check the signed-in buyer's outstanding payment
+      security: [{sessionCookie: []}]
+      parameters:
+        - {name: attempt_id, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "202": {description: Gateway confirmation is pending}
+        "302": {description: Redirect to the finalized order}
+        "404": {description: No matching payment for this buyer}
   /checkout/quote:
     post:
       tags: [Web - buyer]
@@ -740,9 +752,18 @@ paths:
         "403": {$ref: '#/components/responses/Forbidden'}
 
   # ---------------------------------------------------------------- Gateway
+  /static/{filename}:
+    get:
+      tags: [Web - public]
+      summary: Get a public application stylesheet or script
+      parameters:
+        - {name: filename, in: path, required: true, schema: {type: string}}
+      responses:
+        "200": {description: Static asset}
+        "404": {description: Asset not found}
   /health:
     servers:
-      - url: http://gateway:6000
+      - url: https://gateway:6000
         description: Internal Docker network only
     get:
       tags: [Gateway (internal)]
@@ -758,7 +779,7 @@ paths:
                   status: {type: string, enum: [ok]}
   /v1/charges:
     servers:
-      - url: http://gateway:6000
+      - url: https://gateway:6000
         description: Internal Docker network only
     post:
       tags: [Gateway (internal)]
@@ -771,6 +792,8 @@ paths:
 
         **Response authentication:** `X-Gateway-Timestamp` and
         `X-Gateway-Signature = HMAC-SHA256(response_secret, "<ts>.<sha256(body)>")`.
+        The signed response includes a SHA-256 fingerprint of the amount,
+        currency, merchant and simulator label from the original instruction.
 
         `TEST-APPROVE` is approved, anything else is declined. The same idempotency key always
         returns the same charge; reusing it with other parameters returns 409.
@@ -798,6 +821,7 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [charge_id, status, amount, currency, idempotency_key, merchant_id, request_hash]
                 properties:
                   charge_id: {type: string, example: ch_0f3c...}
                   status: {type: string, enum: [Approved, Declined]}
@@ -805,6 +829,7 @@ paths:
                   currency: {type: string}
                   idempotency_key: {type: string}
                   merchant_id: {type: string}
+                  request_hash: {type: string, pattern: '^[a-f0-9]{64}$'}
         "400": {description: Invalid body}
         "401": {description: Bad or missing signature / stale timestamp}
         "409": {description: Idempotency key reused with different parameters}

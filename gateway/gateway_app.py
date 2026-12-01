@@ -4,8 +4,8 @@ A separate service with its own SQLite database. It has exactly one business
 endpoint:  POST /v1/charges
 
 Security properties:
-  * Requests must carry a valid HMAC signature (only the marketplace knows the
-    request secret) and a fresh timestamp.
+  * Requests must carry a valid HMAC signature using the shared request key
+    and a fresh timestamp.
   * Responses are signed with a different secret, so the marketplace can prove
     the answer really came from the gateway.
   * Idempotency: the same idempotency key always returns the same charge.
@@ -64,6 +64,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         MERCHANT_ID=os.environ.get("GATEWAY_MERCHANT_ID", "marketplace-001"),
         MAX_CONTENT_LENGTH=4096,
         PROVIDE_AUTOMATIC_OPTIONS=False,
+        TRUSTED_HOSTS=["gateway", "127.0.0.1", "localhost"],
     )
     if test_config:
         app.config.update(test_config)
@@ -80,7 +81,11 @@ def create_app(test_config: dict | None = None) -> Flask:
     if db_dir:
         os.makedirs(db_dir, exist_ok=True)
     with sqlite3.connect(app.config["DB_PATH"]) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
+        # Retained receipts bind the original instruction via request_hash.
+        conn.execute("UPDATE charges SET card_label = ? WHERE status = 'Declined' AND card_label <> ?",
+                     (DECLINE_LABEL, DECLINE_LABEL))
 
     def get_db():
         if "db" not in g:
@@ -166,7 +171,10 @@ def create_app(test_config: dict | None = None) -> Flask:
                     _json_log("gateway.idempotency_conflict", idempotency_key=data["idempotency_key"])
                     return error(409, "idempotency key reused with different parameters")
                 _json_log("gateway.idempotent_replay", charge_id=row["charge_id"])
-                return signed_json(json.loads(row["response_body"]))
+                receipt = json.loads(row["response_body"])
+                # Add the fingerprint to receipts stored before it was part of the response.
+                receipt["request_hash"] = row["request_hash"]
+                return signed_json(receipt)
 
             status = "Approved" if data["card_label"] == APPROVE_LABEL else "Declined"
             charge_id = "ch_" + uuid.uuid4().hex
@@ -177,6 +185,7 @@ def create_app(test_config: dict | None = None) -> Flask:
                 "currency": data["currency"],
                 "idempotency_key": data["idempotency_key"],
                 "merchant_id": data["merchant_id"],
+                "request_hash": request_hash,
             }
             db.execute(
                 "INSERT INTO charges (charge_id, idempotency_key, merchant_id, request_hash, amount, currency,"
@@ -188,7 +197,7 @@ def create_app(test_config: dict | None = None) -> Flask:
                     request_hash,
                     amount,
                     data["currency"],
-                    data["card_label"],
+                    APPROVE_LABEL if status == "Approved" else DECLINE_LABEL,
                     status,
                     time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                     json.dumps(payload, sort_keys=True),

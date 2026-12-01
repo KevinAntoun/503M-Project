@@ -253,6 +253,27 @@ def test_registration_creates_buyer_only(app):
     assert r.status_code == 201 and r.json["roles"] == ["buyer"]
 
 
+def test_upgrade_replaces_legacy_credentials_and_revokes_tokens(app, monkeypatch, tmp_path):
+    import json
+    import secrets
+
+    from seed import USERS, seed
+
+    email = "finance1@marketplace.lb"
+    token = api_token(app, email)
+    initial = {row[0]: secrets.token_hex(24) for row in USERS}
+    provision = tmp_path / "bootstrap.json"
+    provision.write_text(json.dumps(initial), encoding="utf-8")
+    monkeypatch.setenv("BOOTSTRAP_CREDENTIALS_FILE", str(provision))
+    with app.app_context():
+        seed()
+
+    client = app.test_client()
+    assert client.get("/api/finance/payments", headers=bearer(token)).status_code == 401
+    assert client.post("/api/auth/login", json={"email": email, "password": "Finance1-Pass-2026"}).status_code == 401
+    assert client.get("/api/finance/payments", headers=bearer(api_token(app, email, initial[email]))).status_code == 200
+
+
 def test_password_change_logs_out_other_sessions(app):
     other_device = web_login(app, "buyer2@marketplace.lb")
     this_device = web_login(app, "buyer2@marketplace.lb")
@@ -276,8 +297,6 @@ def test_openapi_documents_every_endpoint(app, tmp_path):
                               "RESPONSE_SECRET": RESP_SECRET})
     for service in (app, gateway):
         for rule in service.url_map.iter_rules():
-            if rule.endpoint == "static":
-                continue
             path = re.sub(r"<(?:[a-z]+:)?([a-z_]+)>", r"{\1}", rule.rule)
             for method in rule.methods - {"HEAD", "OPTIONS"}:
                 assert method.lower() in spec["paths"].get(path, {}), f"{method} {path} not in openapi.yaml"

@@ -21,11 +21,11 @@ Read this top to bottom once. Then use sections 7 and 8 to prepare the demo and 
 4. **Policy check** (`@policy_required("checkout.pay")`): RBAC says Buyer = `C`, so ABAC runs **P3** — the server loads the products from the DB and checks the buyer is not the seller.
 5. **Idempotency check**: was this key already used by this buyer? Same request → return the same order (no new charge). Different request → 409.
 6. **Quote** (`build_quote`): prices come from the DB, coupon is checked, discount is computed (half-up), total = subtotal − discount.
-7. **Reserve inside a SAVEPOINT**:
+7. **Store the payment instruction and reserve stock in a short write transaction**:
    `UPDATE product SET stock = stock - q WHERE id = ? AND stock >= q` → must change exactly 1 row.
    `UPDATE coupon SET used_count = used_count + 1 WHERE used_count < max_uses` → must change 1 row.
    Insert a `coupon_redemption` row → `UNIQUE(coupon_id, buyer_id)` blocks a second use.
-8. **Charge**: the server signs a request to the gateway with HMAC and sends the amount it computed.
+8. **Charge**: the marketplace commits the reservation, then sends the HMAC-signed request over HTTPS.
 9. **Verify the answer**: valid signature, fresh timestamp, same amount, currency, idempotency key, merchant, and a charge ID never used before.
 10. **Approved and verified** → keep the reservations, create order **Paid** + payment row, COMMIT.
     **Anything else** → ROLLBACK TO SAVEPOINT (stock and coupon untouched), create order **Failed**, COMMIT.
@@ -33,7 +33,7 @@ Read this top to bottom once. Then use sections 7 and 8 to prepare the demo and 
 
 Why the savepoint? We want stock and coupon to change **only if the payment is approved**, but we must reserve them **before** charging, otherwise two people could pay for the last item. The savepoint lets us reserve first and undo cleanly if the payment fails.
 
-Why are races impossible? Two reasons. (a) SQLite transactions start with `BEGIN IMMEDIATE`, so only one checkout writes at a time. (b) The `UPDATE ... WHERE stock >= q` is a single atomic statement: the second checkout sees `stock = 0` and changes 0 rows. Reason (b) alone is enough on PostgreSQL too.
+Write transactions reserve stock with `BEGIN IMMEDIATE` and `UPDATE ... WHERE stock >= q`. The conditional update protects the last unit, and WAL lets catalog reads proceed during writes.
 
 ## 3. Files — what each one does and why
 
@@ -74,7 +74,6 @@ Why are races impossible? Two reasons. (a) SQLite transactions start with `BEGIN
 |---|---|
 | `docker-compose.yml` | One command start; `secrets-init` → `gateway` (healthy) → `marketplace` |
 | `scripts/make_secrets.py` | Random secrets, separate file permissions per service |
-| `scripts/attack_demo.py` | 35 live attacks against a running system |
 | `marketplace/openapi.yaml` | Swagger docs for **every** endpoint (a test fails if one is missing) |
 
 ## 4. Access control in plain words
@@ -136,15 +135,15 @@ The engine (`policy.py::_decide`) works like this:
 * **Idempotency**: the gateway stores each key; same key → same charge; same key + different amount → 409.
 * The marketplace also checks the **content**: amount equals the server total, currency USD, same idempotency key and merchant.
 * The gateway has **no published port**: it is on an internal Docker network.
-* This is the same pattern as Stripe (signed timestamp + body, 5 min tolerance, Idempotency-Key). In production: add mutual TLS and key rotation.
+* This is the same pattern as Stripe (signed timestamp + body, 5 min tolerance, Idempotency-Key). The gateway connection uses HTTPS, and the README covers coordinated key rotation.
 
 ## 7. Demo script (about 10 minutes)
 
 1. `docker compose up --build` — show the three services start (secrets-init exits, gateway healthy, marketplace up).
-2. Browser: log in as **Alice** (`buyer@marketplace.lb` / `Buyer1-Pass-2026`), add Olive Oil ×2, coupon `WELCOME10`, *Check coupon* → 22.50, pay with `TEST-APPROVE` → **Paid**.
+2. Browser: log in as **Alice** (`buyer@marketplace.lb` with its generated password), add Olive Oil ×2, coupon `WELCOME10`, *Check coupon* → 22.50, pay with `TEST-APPROVE` → **Paid**.
 3. Same with `TEST-DECLINE` → **Failed**; show stock did not change.
 4. Log in as **Vera** (seller) → *Sales* → mark shipped with `TRK-123456`. Back as Alice → *Confirm delivery* → **Delivered**.
-5. Swagger UI (`/api/docs`): log in as admin with the default password → try `GET /api/admin/users` → 403 "must change". Call `POST /api/admin/credentials` → now it works. Verify Uma (`seller.unverified`).
+5. Swagger UI (`/api/docs`): log in as admin with the generated initial password → try `GET /api/admin/users` → 403 "must change". Call `POST /api/admin/credentials` → now it works. Verify Uma (`seller.unverified`).
 6. Finance: create a coupon; show `GET /api/finance/payments`. Show admin gets 403 on both.
 7. Run the attack session: `python scripts/attack_demo.py` → **35/35 PASS**.
 8. Show logs: `docker compose exec marketplace tail -n 30 /data/logs/audit.log` — point at an `authz.decision` with `"policy": "P1"` and a `payment.charge`.
@@ -190,13 +189,13 @@ Conditional `UPDATE ... WHERE stock >= q` and check the row count, inside a `BEG
 Time-of-check/time-of-use: between the SELECT and the UPDATE another request can buy it. The conditional UPDATE checks and changes in one atomic step.
 
 **Q: What if the payment is declined?**
-We roll back to the savepoint, so stock and coupon are unchanged, then record a Failed order and a Declined payment.
+A verified decline releases the stock and coupon in the same transaction that records the Failed order and the Declined payment.
 
 **Q: How does idempotency work?**
 The checkout page has a UUID. The order table has `UNIQUE(buyer_id, idempotency_key)` and stores a fingerprint of the request. Same key + same fingerprint → return the existing order. Same key + different fingerprint → 409. The gateway key is derived from it, so the gateway also returns the same charge.
 
 **Q: How do you secure marketplace ↔ gateway?**
-HMAC-SHA256 both ways with two keys, signed timestamp (5 min), constant-time compare, idempotency, content checks, internal network. Production: mTLS.
+HMAC-SHA256 both ways with two keys, signed timestamp (5 min), constant-time compare, idempotency, content checks, and HTTPS on a dedicated internal network.
 
 **Q: Could the browser fake a successful payment?**
 No. There is no endpoint for it. The order becomes Paid only inside `checkout()` after the signed gateway answer is verified.
@@ -223,29 +222,12 @@ So many legitimate users behind one IP (the evaluators) are not blocked, while g
 Sequential IDs are easy to guess. P1 already blocks access, UUIDs add defence in depth.
 
 **Q: What would you improve for production?**
-HTTPS + Secure cookies, PostgreSQL, Redis for rate limits, mTLS to the gateway, MFA for staff, key rotation.
+Options for higher load include a database with concurrent writers. Staff MFA and centralized audit retention support a shared installation.
 
 **Q: Why SQLite?**
-Simple and each service has its own file. `BEGIN IMMEDIATE` makes checkouts strictly serial. The code also works on PostgreSQL because the conditional updates do not depend on SQLite.
+Each service keeps a SQLite database. Write transactions are short, and the marketplace contacts the gateway after releasing its write lock.
 
 ## 9. Running things
 
-```bash
-docker compose up --build            # start
-docker compose logs -f marketplace   # live logs
-docker compose down -v               # stop and delete all data (fresh seed next time)
-```
-
-Without Docker (for development):
-
-```bash
-pip install -r marketplace/requirements.txt
-export MARKETPLACE_SECRET_KEY=$(python -c "import secrets;print(secrets.token_hex(32))")
-export GATEWAY_REQUEST_SECRET=$(python -c "import secrets;print(secrets.token_hex(32))")
-export GATEWAY_RESPONSE_SECRET=$(python -c "import secrets;print(secrets.token_hex(32))")
-export GATEWAY_DB_PATH=./gw.db DATABASE_URL=sqlite:///$(pwd)/m.db LOG_DIR=./logs GATEWAY_URL=http://127.0.0.1:6000
-(cd gateway && gunicorn -b 127.0.0.1:6000 "gateway_app:create_app()" &)
-cd marketplace && python seed.py && gunicorn -b 127.0.0.1:5000 --threads 8 wsgi:app
-```
-
-On Windows PowerShell use `$env:NAME="value"` instead of `export`, or just use Docker.
+Follow the README to start the HTTPS deployment, obtain the browser certificate
+authority, provision demo accounts and view the audit stream.

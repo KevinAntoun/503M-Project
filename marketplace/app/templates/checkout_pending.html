@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block title %}Payment verification{% endblock %}
+{% block content %}
+<h1>Payment verification in progress</h1>
+<p>We’ll keep checking the original payment. You can check its status here or return from your orders.</p>
+<p><a href="{{ request.path }}">Check payment status</a> · <a href="{{ url_for('web.my_orders') }}">My orders</a></p>
+{% endblock %}

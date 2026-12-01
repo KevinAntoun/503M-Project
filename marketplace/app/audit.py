@@ -15,31 +15,47 @@ Never logged: passwords, tokens, session cookies, full secrets.
 import json
 import logging
 import os
+import sys
 from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
+from uuid import uuid4
 
-from flask import has_request_context, request
+from flask import current_app, g, has_app_context, has_request_context, request
+from werkzeug.local import LocalProxy
 
 _logger = logging.getLogger("marketplace.audit")
+
+
+class PrivateAuditFile(RotatingFileHandler):
+    def _open(self):
+        def private_open(path, flags):
+            return os.open(path, flags, 0o600)
+
+        return open(self.baseFilename, self.mode, encoding=self.encoding, opener=private_open)
 
 
 def init_audit_logging(app):
     _logger.setLevel(logging.INFO)
     _logger.propagate = False
-    if _logger.handlers:
-        return
     fmt = logging.Formatter("%(message)s")
-    stream = logging.StreamHandler()
-    stream.setFormatter(fmt)
-    _logger.addHandler(stream)
+    if not _logger.handlers:
+        stream = logging.StreamHandler(LocalProxy(lambda: sys.stdout))
+        stream.setFormatter(fmt)
+        _logger.addHandler(stream)
     log_dir = app.config.get("LOG_DIR")
     if log_dir:
         try:
-            os.makedirs(log_dir, exist_ok=True)
-            fh = logging.FileHandler(os.path.join(log_dir, "audit.log"), encoding="utf-8")
+            os.makedirs(log_dir, mode=0o700, exist_ok=True)
+            if os.name == "posix":
+                os.chmod(log_dir, 0o700)
+            fh = PrivateAuditFile(os.path.join(log_dir, "audit.log"), maxBytes=4 * 1024 * 1024,
+                                  backupCount=4, encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(fh.baseFilename, 0o600)
             fh.setFormatter(fmt)
-            _logger.addHandler(fh)
+            app.extensions["audit_file"] = fh
         except OSError:
-            _logger.warning("could not open audit log file; logging to stdout only")
+            audit("audit.file_unavailable")
 
 
 def _clean(value):
@@ -49,12 +65,38 @@ def _clean(value):
     return value
 
 
-def audit(event: str, **fields):
+def _record(event: str, fields: dict) -> str:
     record = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "event": event}
     if has_request_context():
+        if "audit_request_id" not in g:
+            g.audit_request_id = uuid4().hex
+        record["request_id"] = g.audit_request_id
         record["ip"] = request.remote_addr
         record["method"] = request.method
-        record["path"] = _clean(request.path)
+        record["path"] = request.url_rule.rule if request.url_rule else None
     for key, value in fields.items():
         record[key] = _clean(value)
-    _logger.info(json.dumps(record, default=str, sort_keys=True))
+    return json.dumps(record, default=str, sort_keys=True)
+
+
+def _emit(record: str):
+    _logger.info(record)
+    handler = current_app.extensions.get("audit_file") if has_app_context() else None
+    if handler:
+        handler.handle(_logger.makeRecord(_logger.name, logging.INFO, __file__, 0, record, (), None))
+
+
+def audit(event: str, **fields):
+    _emit(_record(event, fields))
+
+
+def commit_with_audit(*events: tuple[str, dict]):
+    """Commit business changes together with durable copies of their audit events."""
+    from .extensions import db
+    from .models import AuditEvent
+
+    records = [_record(event, fields) for event, fields in events]
+    db.session.add_all(AuditEvent(record=record) for record in records)
+    db.session.commit()
+    for record in records:
+        _emit(record)

@@ -5,10 +5,10 @@ The marketplace trusts a payment ONLY if all of these hold:
   2. the response HMAC signature is valid (gateway response secret)
   3. the response timestamp is fresh (replay window)
   4. idempotency_key, merchant_id, amount and currency in the response are
-     exactly what the server sent (amount = total computed by the server)
+     exactly what the server sent, and the request hash binds the card label
   5. status is Approved and the charge_id has never been used before
-If anything fails the order is recorded as Failed and a security alert is
-logged. The browser is never involved in this exchange.
+Uncertain outcomes leave the payment instruction available for reconciliation.
+The browser is never involved in this exchange.
 """
 import hashlib
 import hmac
@@ -43,18 +43,29 @@ def _sha(body: bytes) -> str:
 
 
 def _default_transport(url: str, body: bytes, headers: dict):
-    resp = requests.post(url, data=body, headers=headers, timeout=10, allow_redirects=False)
-    return resp.status_code, resp.content, dict(resp.headers)
+    if not url.startswith("https://"):
+        raise RuntimeError("Gateway transport requires HTTPS.")
+    with requests.Session() as client:
+        client.trust_env = False
+        with client.post(url, data=body, headers=headers, timeout=(2, 3), allow_redirects=False,
+                         verify=current_app.config.get("GATEWAY_CA_FILE") or True, stream=True) as resp:
+            response = bytearray()
+            for chunk in resp.iter_content(chunk_size=4096):
+                response.extend(chunk)
+                if len(response) > 4096:
+                    raise requests.RequestException("Gateway response exceeds the size limit.")
+            return resp.status_code, bytes(response), dict(resp.headers)
 
 
-def charge(card_label: str, amount_cents: int, currency: str, idempotency_key: str) -> ChargeResult:
+def charge(card_label: str, amount_cents: int, currency: str, idempotency_key: str,
+           merchant_id: str) -> ChargeResult:
     cfg = current_app.config
     payload = {
         "card_label": card_label,
         "amount": amount_cents,
         "currency": currency,
         "idempotency_key": idempotency_key,
-        "merchant_id": cfg["GATEWAY_MERCHANT_ID"],
+        "merchant_id": merchant_id,
     }
     body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     ts = str(int(time.time()))
@@ -95,11 +106,14 @@ def verify_response(status_code: int, resp_body: bytes, resp_headers: dict, sent
         return ChargeResult(False, True, None, "Rejected", "gateway response must be an object")
 
     amount = data.get("amount")
+    fingerprint_fields = {key: sent[key] for key in ("card_label", "amount", "currency", "merchant_id")}
+    request_hash = _sha(json.dumps(fingerprint_fields, sort_keys=True).encode())
     checks = [
         (data.get("idempotency_key") == sent["idempotency_key"], "idempotency key mismatch"),
         (data.get("merchant_id") == sent["merchant_id"], "merchant mismatch"),
         (isinstance(amount, int) and not isinstance(amount, bool) and amount == sent["amount"], "amount mismatch"),
         (data.get("currency") == sent["currency"], "currency mismatch"),
+        (data.get("request_hash") == request_hash, "request fingerprint mismatch"),
         (data.get("status") in ("Approved", "Declined"), "unknown status"),
         (isinstance(data.get("charge_id"), str) and CHARGE_ID_RE.fullmatch(data["charge_id"]), "bad charge id"),
     ]

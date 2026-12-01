@@ -251,3 +251,37 @@ class Payment(db.Model):
         CheckConstraint("status IN ('Approved','Declined','Rejected')", name="ck_payment_status"),
         CheckConstraint("amount_cents >= 0", name="ck_payment_amount"),
     )
+
+
+class CheckoutAttempt(db.Model):
+    """Durable payment instruction and reservations awaiting a verified result."""
+    public_id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    buyer_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, unique=True)
+    seller_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    coupon_id = db.Column(db.Integer, db.ForeignKey("coupon.id"))
+    idempotency_key = db.Column(db.String(64), nullable=False)
+    request_fingerprint = db.Column(db.String(64), nullable=False)
+    shipping_address = db.Column(db.String(300), nullable=False)
+    card_label = db.Column(db.String(32), nullable=False)
+    merchant_id = db.Column(db.String(128), nullable=False)
+    currency = db.Column(db.String(3), nullable=False)
+    subtotal_cents = db.Column(db.Integer, nullable=False)
+    discount_cents = db.Column(db.Integer, nullable=False)
+    total_cents = db.Column(db.Integer, nullable=False)
+    next_retry_at = db.Column(db.DateTime, nullable=False, index=True)
+    last_issue = db.Column(db.String(120))
+    lines = db.relationship("CheckoutReservation", cascade="all, delete-orphan", lazy="selectin")
+
+
+class CheckoutReservation(db.Model):
+    attempt_id = db.Column(db.String(36), db.ForeignKey("checkout_attempt.public_id"), primary_key=True)
+    product_id = db.Column(db.Integer, db.ForeignKey("product.id"), primary_key=True, index=True)
+    product_name = db.Column(db.String(120), nullable=False)
+    unit_price_cents = db.Column(db.Integer, nullable=False)
+    quantity = db.Column(db.Integer, nullable=False)
+    line_total_cents = db.Column(db.Integer, nullable=False)
+
+
+class AuditEvent(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    record = db.Column(db.Text, nullable=False)

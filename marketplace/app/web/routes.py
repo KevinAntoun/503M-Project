@@ -10,7 +10,7 @@ from flask_login import current_user, login_user, logout_user
 
 from ..audit import audit
 from ..extensions import db, limiter
-from ..models import ORDER_FAILED, PRODUCT_DRAFT, PRODUCT_PUBLISHED, Order, Product
+from ..models import ORDER_FAILED, PRODUCT_DRAFT, PRODUCT_PUBLISHED, CheckoutAttempt, Order, Product
 from ..security.authz import policy_required
 from ..security.policy import COLLECTION
 from ..security.ratelimit import checkout_limit, coupon_limit, limit_login_email, limit_login_ip, register_limit, user_key
@@ -168,6 +168,9 @@ def _reject_tampering():
 @web_bp.get("/checkout")
 @policy_required("checkout.view")
 def checkout_page():
+    pending = CheckoutAttempt.query.filter_by(buyer_id=current_user.id).first()
+    if pending is not None:
+        return redirect(url_for("web.checkout_pending", attempt_id=pending.public_id))
     # A fresh idempotency key per checkout page. Re-submitting the same form
     # (double click, refresh, replay in Burp) reuses it -> no double charge.
     return render_template("checkout.html", idempotency_key=str(uuid.uuid4()))
@@ -206,6 +209,9 @@ def checkout_submit():
     except ServiceError as err:
         flash(err.message, "error")
         return redirect(url_for("web.checkout_page"))
+    if isinstance(order, CheckoutAttempt):
+        session["clear_cart_order"] = order.public_id
+        return redirect(url_for("web.checkout_pending", attempt_id=order.public_id))
     if order.status == ORDER_FAILED:
         if order.charge_id is None:
             flash("The payment could not be verified. The order was recorded as Failed.", "error")
@@ -219,13 +225,25 @@ def checkout_submit():
     return redirect(url_for("web.order_detail", public_id=order.public_id))
 
 
+@web_bp.get("/checkout/pending/<uuid:attempt_id>")
+@policy_required("checkout.view")
+def checkout_pending(attempt_id):
+    public_id = str(attempt_id)
+    if CheckoutAttempt.query.filter_by(public_id=public_id, buyer_id=current_user.id).first() is not None:
+        return render_template("checkout_pending.html"), 202, {"Retry-After": "10"}
+    if Order.query.filter_by(public_id=public_id, buyer_id=current_user.id).first() is None:
+        abort(404)
+    return redirect(url_for("web.order_detail", public_id=public_id))
+
+
 # --- buyer: orders ---------------------------------------------------------------
 
 @web_bp.get("/orders")
 @policy_required("order.list_own", load=lambda **_: COLLECTION)
 def my_orders():
     rows = Order.query.filter_by(buyer_id=current_user.id).order_by(Order.id.desc()).all()
-    return render_template("orders.html", orders=rows)
+    pending = CheckoutAttempt.query.filter_by(buyer_id=current_user.id).first()
+    return render_template("orders.html", orders=rows, pending=pending)
 
 
 @web_bp.get("/orders/<public_id>")
@@ -235,7 +253,8 @@ def order_detail(public_id):
     paid_items = None
     if session.get("clear_cart_order") == order.public_id:
         session.pop("clear_cart_order")
-        paid_items = {str(item.product_id): item.quantity for item in order.items}
+        if order.status != ORDER_FAILED:
+            paid_items = {str(item.product_id): item.quantity for item in order.items}
     return render_template("order.html", order=order, paid_items=paid_items)
 
 

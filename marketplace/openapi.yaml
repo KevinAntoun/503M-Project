@@ -8,12 +8,12 @@ info:
     **Two ways to authenticate**
     * **JSON API (`/api/...`)** - log in with `POST /api/auth/login`, copy the `token`, click
       **Authorize** and paste it. The API only accepts `Authorization: Bearer <token>`;
-      session cookies are ignored there (so the API cannot be attacked with CSRF).
+      business endpoints ignore session cookies. Staff use a web session to open the documentation.
     * **Web interface (Buyer / Seller)** - HTML forms with a session cookie. Every POST form needs the
       `csrf_token` field from the page. These endpoints are listed under the *Web* tags so that every
       endpoint is documented; use the browser (or Burp) to call them.
 
-    Every endpoint is checked by the central policy module (RBAC matrix + ABAC policies P1-P4).
+    Marketplace endpoints are checked by the central policy module (RBAC matrix + ABAC policies P1-P4).
     Money values are strings with 2 decimals (e.g. "12.50"); the server stores integer cents.
 
     The Payment Gateway Simulator is a separate internal service, documented at the end
@@ -161,7 +161,7 @@ components:
       description: Invalid input
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     TooMany:
-      description: Rate limit exceeded or account temporarily locked
+      description: Rate limit exceeded
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     Redirect:
       description: Redirect (HTML flow). Errors are shown as a flash message on the next page.
@@ -247,6 +247,7 @@ paths:
       responses:
         "200": {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/User'}}}}
         "401": {$ref: '#/components/responses/Unauthorized'}
+        "403": {description: The default admin must change their credentials first}
   /api/admin/credentials:
     post:
       tags: [Admin (API)]
@@ -278,8 +279,14 @@ paths:
       summary: Browse / search Published products (no login needed)
       parameters:
         - {name: q, in: query, schema: {type: string, maxLength: 80}}
+        - {name: after, in: query, schema: {type: integer, format: int64, minimum: 1}}
       responses:
-        "200": {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Product'}}}}}
+        "200":
+          description: Up to 50 products
+          headers:
+            Link: {description: URL of the next page when available, schema: {type: string}}
+          content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Product'}}}}
+        "400": {$ref: '#/components/responses/BadRequest'}
   /api/products/{product_id}:
     get:
       tags: [Catalog (public)]
@@ -317,8 +324,15 @@ paths:
       tags: [Finance Officer (API)]
       summary: View all payments (approved, declined and rejected)
       security: [{bearerAuth: []}]
+      parameters:
+        - {name: before, in: query, schema: {type: integer, format: int64, minimum: 1}}
       responses:
-        "200": {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Payment'}}}}}
+        "200":
+          description: Up to 500 payments, newest first
+          headers:
+            Link: {description: URL of the next page when available, schema: {type: string}}
+          content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Payment'}}}}
+        "400": {$ref: '#/components/responses/BadRequest'}
         "403": {$ref: '#/components/responses/Forbidden'}
 
   # ---------------------------------------------------------------- Admin
@@ -373,18 +387,23 @@ paths:
     get:
       tags: [Docs]
       summary: This OpenAPI document
+      security: [{sessionCookie: []}]
       responses:
         "200": {description: YAML}
   /api/docs:
     get:
       tags: [Docs]
       summary: Swagger UI
+      security: [{sessionCookie: []}]
       responses:
         "200": {$ref: '#/components/responses/Html'}
+        "302": {$ref: '#/components/responses/Redirect'}
+        "403": {$ref: '#/components/responses/Forbidden'}
   /api/docs/{filename}:
     get:
       tags: [Docs]
       summary: Swagger UI static files (allow-listed names only)
+      security: [{sessionCookie: []}]
       parameters:
         - {name: filename, in: path, required: true, schema: {type: string}}
       responses:
@@ -398,6 +417,7 @@ paths:
       summary: Catalog page - browse / search Published products
       parameters:
         - {name: q, in: query, schema: {type: string}}
+        - {name: after, in: query, schema: {type: integer, format: int64, minimum: 1}}
       responses:
         "200": {$ref: '#/components/responses/Html'}
   /products/{product_id}:
@@ -555,6 +575,7 @@ paths:
                 product_id: {type: array, items: {type: integer}}
                 quantity: {type: array, items: {type: integer}}
                 coupon_code: {type: string}
+                idempotency_key: {type: string, format: uuid, description: Bind the displayed quote to this checkout}
       responses:
         "200": {description: Quote, content: {application/json: {schema: {$ref: '#/components/schemas/Quote'}}}}
         "400": {$ref: '#/components/responses/BadRequest'}
@@ -651,15 +672,18 @@ paths:
           application/x-www-form-urlencoded:
             schema:
               type: object
+              required: [csrf_token, name, price, stock, revision]
               properties:
                 csrf_token: {type: string}
                 name: {type: string}
                 description: {type: string}
                 price: {type: string}
                 stock: {type: integer}
+                revision: {type: string, description: Opaque product revision from the current edit form}
       responses:
         "302": {$ref: '#/components/responses/Redirect'}
         "403": {$ref: '#/components/responses/Forbidden'}
+        "409": {description: The product changed after the edit form was opened}
   /seller/products/{product_id}/publish:
     post:
       tags: [Web - seller]
@@ -716,6 +740,22 @@ paths:
         "403": {$ref: '#/components/responses/Forbidden'}
 
   # ---------------------------------------------------------------- Gateway
+  /health:
+    servers:
+      - url: http://gateway:6000
+        description: Internal Docker network only
+    get:
+      tags: [Gateway (internal)]
+      summary: Gateway health check
+      responses:
+        "200":
+          description: Gateway is running
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: {type: string, enum: [ok]}
   /v1/charges:
     servers:
       - url: http://gateway:6000
@@ -747,7 +787,7 @@ paths:
               additionalProperties: false
               properties:
                 card_label: {type: string, example: TEST-APPROVE}
-                amount: {type: integer, description: cents, example: 2250}
+                amount: {type: integer, description: cents, minimum: 0, maximum: 100000000, example: 2250}
                 currency: {type: string, enum: [USD]}
                 idempotency_key: {type: string}
                 merchant_id: {type: string, example: marketplace-001}
@@ -768,3 +808,4 @@ paths:
         "400": {description: Invalid body}
         "401": {description: Bad or missing signature / stale timestamp}
         "409": {description: Idempotency key reused with different parameters}
+        "413": {description: Request body too large}

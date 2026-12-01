@@ -46,6 +46,18 @@ def test_login_is_rate_limited(strict_app):
     assert 429 in codes
 
 
+def test_login_limits_share_a_budget(strict_app):
+    strict_app.config["WTF_CSRF_ENABLED"] = False
+    client = strict_app.test_client()
+    credentials = {"email": "unregistered@marketplace.lb", "password": "wrong-password"}
+    for i in range(5):
+        result = (client.post("/login", data=credentials) if i % 2
+                  else client.post("/api/auth/login", json=credentials))
+        assert result.status_code == 401
+    assert client.post("/login", data=credentials).status_code == 429
+    assert client.post("/api/auth/login", json=credentials).status_code == 429
+
+
 def test_coupon_check_is_rate_limited(strict_app):
     # Log in through the API-free path: disable CSRF only for this client by using the session directly.
     strict_app.config["WTF_CSRF_ENABLED"] = False
@@ -91,7 +103,22 @@ def test_account_lockout_after_repeated_failures(app):
     for _ in range(5):
         c.post("/api/auth/login", json={"email": "buyer2@marketplace.lb", "password": "wrong-password-1"})
     r = c.post("/api/auth/login", json={"email": "buyer2@marketplace.lb", "password": "Buyer2-Pass-2026"})
-    assert r.status_code == 429
+    unknown = c.post("/api/auth/login", json={"email": "nobody@marketplace.lb", "password": "wrong-password"})
+    assert r.status_code == unknown.status_code == 401 and r.json == unknown.json
+
+
+def test_logout_revokes_only_current_web_session(app):
+    from app.models import WebSession
+
+    browser = web_login(app, "buyer@marketplace.lb")
+    other = web_login(app, "buyer@marketplace.lb")
+    with app.app_context():
+        assert WebSession.query.count() == 2
+    assert browser.post("/logout").status_code == 302
+    with app.app_context():
+        assert WebSession.query.count() == 1
+    assert browser.get("/orders").status_code == 302
+    assert other.get("/orders").status_code == 200
 
 
 def test_security_headers(client):

@@ -13,8 +13,7 @@ from ..extensions import db, limiter
 from ..models import ORDER_FAILED, PRODUCT_DRAFT, PRODUCT_PUBLISHED, Order, Product
 from ..security.authz import policy_required
 from ..security.policy import COLLECTION
-from ..security.ratelimit import (checkout_limit, coupon_limit, email_key, failed_login, login_email_limit,
-                                  login_ip_limit, register_limit, user_key)
+from ..security.ratelimit import checkout_limit, coupon_limit, limit_login_email, limit_login_ip, register_limit, user_key
 from ..services import accounts, checkout as checkout_svc, orders as orders_svc, products as products_svc
 from ..services.coupons import normalize_code
 from ..services.errors import ServiceError
@@ -47,9 +46,18 @@ def _checkout_products(**_):
 
 def _safe_next(target: str | None) -> str:
     # Prevent open redirects: only local paths like "/orders".
-    if target and target.startswith("/") and not target.startswith("//") and "\\" not in target:
+    if (target and target.startswith("/") and not target.startswith("//") and "\\" not in target
+            and all(ord(ch) >= 32 and ord(ch) != 127 for ch in target)):
         return target
     return url_for("web.catalog")
+
+
+def _start_browser_session(user):
+    raw = accounts.issue_web_session(user, session.get("web_session"))
+    session.clear()
+    login_user(user)
+    session["web_session"] = raw
+    session.permanent = True
 
 
 # --- public ------------------------------------------------------------------
@@ -58,8 +66,9 @@ def _safe_next(target: str | None) -> str:
 @policy_required("catalog.browse")
 def catalog():
     q = request.args.get("q", "")
-    items = products_svc.search_published(q)
-    return render_template("catalog.html", products=items, q=q)
+    after = request.args.get("after")
+    items, next_cursor = products_svc.search_published(q, after)
+    return render_template("catalog.html", products=items, q=q, after=after, next_cursor=next_cursor)
 
 
 @web_bp.get("/products/<int:product_id>")
@@ -90,8 +99,8 @@ def register():
 
 @web_bp.route("/login", methods=["GET", "POST"])
 @policy_required("auth.login")
-@limiter.limit(login_ip_limit, methods=["POST"], deduct_when=failed_login)
-@limiter.limit(login_email_limit, key_func=email_key, methods=["POST"], deduct_when=failed_login)
+@limit_login_ip
+@limit_login_email
 def login():
     if request.method == "POST":
         try:
@@ -99,9 +108,7 @@ def login():
         except ServiceError as err:
             flash(err.message, "error")
             return render_template("login.html"), err.status
-        session.clear()  # new session on login (no session fixation)
-        login_user(user)
-        session.permanent = True
+        _start_browser_session(user)
         if user.must_change_credentials:
             flash("The default admin must change email and password via the API first.", "error")
         return redirect(_safe_next(request.args.get("next")))
@@ -112,6 +119,7 @@ def login():
 @policy_required("auth.logout")
 def logout():
     audit("auth.logout", user_id=current_user.id)
+    accounts.revoke_web_session(session.get("web_session"))
     logout_user()
     session.clear()
     return redirect(url_for("web.catalog"))
@@ -127,8 +135,7 @@ def change_password():
         except ServiceError as err:
             flash(err.message, "error")
             return render_template("password.html"), 400
-        session.clear()
-        login_user(user)  # keep this device logged in with the new session version
+        _start_browser_session(user)
         flash("Password changed. Other sessions were logged out.", "ok")
         return redirect(url_for("web.catalog"))
     return render_template("password.html")
@@ -174,6 +181,13 @@ def checkout_quote():
     items = checkout_svc.parse_items(request.form.getlist("product_id"), request.form.getlist("quantity"))
     code = request.form.get("coupon_code")
     quote = checkout_svc.build_quote(current_user._get_current_object(), items, normalize_code(code))
+    raw_key = request.form.get("idempotency_key")
+    if raw_key is not None:
+        key = checkout_svc.parse_idempotency_key(raw_key)
+        quotes = session.get("checkout_quotes", {})
+        quotes.pop(key, None)
+        quotes[key] = quote.fingerprint()
+        session["checkout_quotes"] = dict(list(quotes.items())[-8:])
     return jsonify(quote.to_dict())
 
 
@@ -187,17 +201,22 @@ def checkout_submit():
             request.form.getlist("product_id"), request.form.getlist("quantity"),
             request.form.get("shipping_address"), request.form.get("coupon_code"),
             request.form.get("card_label"), request.form.get("idempotency_key"))
-        order, replayed = checkout_svc.checkout(current_user._get_current_object(), req)
+        quoted = session.get("checkout_quotes", {}).get(req.idempotency_key)
+        order, replayed = checkout_svc.checkout(current_user._get_current_object(), req, quoted)
     except ServiceError as err:
         flash(err.message, "error")
         return redirect(url_for("web.checkout_page"))
     if order.status == ORDER_FAILED:
-        flash("Payment was declined. Your order was recorded as Failed; nothing was charged.", "error")
+        if order.charge_id is None:
+            flash("The payment could not be verified. The order was recorded as Failed.", "error")
+        else:
+            flash("Payment was declined. Your cart is ready to retry.", "error")
     elif replayed:
         flash("This checkout was already processed. No second charge was made.", "ok")
     else:
         flash("Payment approved. Thank you for your order!", "ok")
-    return redirect(url_for("web.order_detail", public_id=order.public_id, clear_cart=1))
+        session["clear_cart_order"] = order.public_id
+    return redirect(url_for("web.order_detail", public_id=order.public_id))
 
 
 # --- buyer: orders ---------------------------------------------------------------
@@ -212,7 +231,12 @@ def my_orders():
 @web_bp.get("/orders/<public_id>")
 @policy_required("order.view", load=lambda public_id: _load_order(public_id))
 def order_detail(public_id):
-    return render_template("order.html", order=g.authz_resource)
+    order = g.authz_resource
+    paid_items = None
+    if session.get("clear_cart_order") == order.public_id:
+        session.pop("clear_cart_order")
+        paid_items = {str(item.product_id): item.quantity for item in order.items}
+    return render_template("order.html", order=order, paid_items=paid_items)
 
 
 @web_bp.post("/orders/<public_id>/confirm-delivery")
@@ -260,14 +284,17 @@ def seller_product_edit(product_id):
     if request.method == "POST":
         try:
             products_svc.update_product(product, request.form.get("name"), request.form.get("description"),
-                                        request.form.get("price"), request.form.get("stock"))
+                                        request.form.get("price"), request.form.get("stock"),
+                                        request.form.get("revision"))
         except ServiceError as err:
             flash(err.message, "error")
-            return render_template("seller/product_form.html", product=product, form=request.form), 400
+            return render_template("seller/product_form.html", product=product, form=request.form,
+                                   stale=err.status == 409), err.status
         flash("Product updated.", "ok")
         return redirect(url_for("web.seller_products"))
     form = {"name": product.name, "description": product.description,
-            "price": f"{product.price_cents // 100}.{product.price_cents % 100:02d}", "stock": product.stock}
+            "price": f"{product.price_cents // 100}.{product.price_cents % 100:02d}", "stock": product.stock,
+            "revision": product.updated_at.isoformat()}
     return render_template("seller/product_form.html", product=product, form=form)
 
 

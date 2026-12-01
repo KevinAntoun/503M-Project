@@ -7,7 +7,7 @@
   <title>{% block title %}Marketplace{% endblock %}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
-<body>
+<body{% if current_user.is_authenticated and current_user.has_role('buyer') %} data-cart-owner="{{ current_user.id }}"{% endif %}>
 <header class="top">
   <a class="brand" href="{{ url_for('web.catalog') }}">Multi-Vendor Marketplace</a>
   <nav>
@@ -24,6 +24,9 @@
         <a href="{{ url_for('web.become_seller') }}">Become a seller</a>
       {% endif %}
       <a href="{{ url_for('web.change_password') }}">Password</a>
+      {% if current_user.has_role('admin') or current_user.has_role('finance') %}
+        <a href="{{ url_for('docs.swagger_ui') }}">API docs</a>
+      {% endif %}
       <form method="post" action="{{ url_for('web.logout') }}" class="inline">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <button type="submit" class="link">Log out ({{ current_user.full_name }})</button>
@@ -32,7 +35,6 @@
       <a href="{{ url_for('web.login') }}">Log in</a>
       <a href="{{ url_for('web.register') }}">Register</a>
     {% endif %}
-    <a href="/api/docs">API docs</a>
   </nav>
 </header>
 <main>

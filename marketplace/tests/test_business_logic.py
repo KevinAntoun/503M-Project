@@ -1,4 +1,5 @@
 """Business-logic attacks from the project brief, run against the real app."""
+import re
 import threading
 import uuid
 
@@ -43,6 +44,60 @@ def test_quote_shows_server_total(app):
                                         "price": "0.01"})
     assert r.status_code == 200
     assert r.json["subtotal"] == "25.00" and r.json["discount"] == "2.50" and r.json["total"] == "22.50"
+
+
+def test_checkout_rechecks_displayed_quote(app):
+    buyer = web_login(app, "buyer@marketplace.lb")
+    pid = product_id(app, "Olive Oil 1L")
+    key = str(uuid.uuid4())
+    quote = buyer.post("/checkout/quote", data={"product_id": pid, "quantity": "1", "idempotency_key": key})
+    assert quote.json["total"] == "12.50"
+    with app.app_context():
+        db.session.get(Product, pid).price_cents = 1300
+        db.session.commit()
+
+    result = checkout(buyer, [(pid, 1)], key=key)
+    assert result.location == "/checkout"
+    assert "Check the updated total before paying" in buyer.get(result.location).text
+    with app.app_context():
+        assert Order.query.count() == Payment.query.count() == 0
+
+
+def test_checkout_enforces_gateway_ceiling(app):
+    from gateway_app import MAX_AMOUNT_CENTS
+    from app.gateway_client import MAX_CHARGE_CENTS
+
+    assert MAX_CHARGE_CENTS == MAX_AMOUNT_CENTS
+    buyer = web_login(app, "buyer@marketplace.lb")
+    pid = product_id(app, "Olive Oil 1L")
+    with app.app_context():
+        db.session.get(Product, pid).price_cents = MAX_CHARGE_CENTS // 2
+        db.session.commit()
+
+    assert buyer.post("/checkout/quote", data={"product_id": pid, "quantity": 2}).status_code == 200
+    assert buyer.post("/checkout/quote", data={"product_id": pid, "quantity": 3}).status_code == 400
+    assert checkout(buyer, [(pid, 3)]).location == "/checkout"
+    with app.app_context():
+        assert Order.query.count() == Payment.query.count() == 0
+
+
+def test_stale_product_edit_preserves_stock(app):
+    pid = product_id(app, "Last Copy Book")
+    seller = web_login(app, "seller.verified@marketplace.lb")
+    buyer = web_login(app, "buyer@marketplace.lb")
+    path = f"/seller/products/{pid}/edit"
+    revision = re.search(r'name="revision" value="([^"]+)"', seller.get(path).text)[1]
+    assert order_id_from(checkout(buyer, [(pid, 1)]))
+
+    fields = {"name": "Last Copy Book", "description": "Revised description",
+              "price": "20.00", "stock": "1", "revision": revision}
+    assert seller.post(path, data=fields).status_code == 409
+    assert _stock(app, "Last Copy Book") == 0
+
+    fields["revision"] = re.search(r'name="revision" value="([^"]+)"', seller.get(path).text)[1]
+    fields["stock"] = "0"
+    assert seller.post(path, data=fields).status_code == 302
+    assert _stock(app, "Last Copy Book") == 0
 
 
 # --- Valid inputs -------------------------------------------------------------------------
@@ -131,14 +186,19 @@ def test_expired_and_future_coupons_rejected(app):
 def test_declined_payment_changes_nothing(app):
     c = web_login(app, "buyer@marketplace.lb")
     oil = product_id(app, "Olive Oil 1L")
-    o = _order(app, order_id_from(checkout(c, [(oil, 3)], coupon="SINGLEUSE", card="TEST-DECLINE")))
+    declined = checkout(c, [(oil, 3)], coupon="SINGLEUSE", card="TEST-DECLINE")
+    assert 'id="clear-cart"' not in c.get(declined.location).text
+    o = _order(app, order_id_from(declined))
     assert o.status == "Failed"
     assert _stock(app, "Olive Oil 1L") == 50
     assert _coupon_used(app, "SINGLEUSE") == 0
     with app.app_context():
         assert CouponRedemption.query.count() == 0
     # The coupon is still usable afterwards
-    assert _order(app, order_id_from(checkout(c, [(oil, 1)], coupon="SINGLEUSE"))).status == "Paid"
+    paid = checkout(c, [(oil, 1)], coupon="SINGLEUSE")
+    assert _order(app, order_id_from(paid)).status == "Paid"
+    assert 'id="clear-cart"' in c.get(paid.location).text
+    assert 'id="clear-cart"' not in c.get(paid.location).text
 
 
 def _parallel(fns):

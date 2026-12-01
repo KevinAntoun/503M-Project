@@ -46,9 +46,10 @@ services:
       MARKETPLACE_SECRET_KEY_FILE: /run/mvm-secrets/marketplace/secret_key
       GATEWAY_REQUEST_SECRET_FILE: /run/mvm-secrets/shared/gateway_request
       GATEWAY_RESPONSE_SECRET_FILE: /run/mvm-secrets/shared/gateway_response
-      COOKIE_SECURE: "0"          # set to 1 when served over HTTPS
+      COOKIE_SECURE: "${MARKETPLACE_COOKIE_SECURE:-0}"  # set to 1 when served over HTTPS
+      TRUSTED_HOSTS: "${MARKETPLACE_TRUSTED_HOSTS:-localhost,127.0.0.1}"
     ports:
-      - "5000:5000"
+      - "${MARKETPLACE_BIND_HOST:-127.0.0.1}:5000:5000"
     volumes:
       - marketplace-data:/data
       - secrets:/run/mvm-secrets:ro

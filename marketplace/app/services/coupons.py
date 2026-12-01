@@ -56,10 +56,10 @@ def _parse_dt(raw, field) -> datetime:
         raise ServiceError(f"{field} must be an ISO date-time string, e.g. 2026-12-01T00:00:00")
     try:
         value = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
-    except ValueError as exc:
+        if value.tzinfo is not None:  # store everything as naive UTC
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    except (ValueError, OverflowError) as exc:
         raise ServiceError(f"{field} must be an ISO date-time string, e.g. 2026-12-01T00:00:00") from exc
-    if value.tzinfo is not None:  # store everything as naive UTC
-        value = value.astimezone(timezone.utc).replace(tzinfo=None)
     return value
 
 

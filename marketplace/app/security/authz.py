@@ -14,9 +14,10 @@ from functools import wraps
 
 from flask import abort, current_app, g, request
 from flask_login import current_user
+from werkzeug.exceptions import HTTPException, NotFound
 
 from ..audit import audit
-from .policy import ANONYMOUS, resource_from, subject_from_user
+from .policy import ANONYMOUS, Decision, resource_from, subject_from_user
 
 POLICY_ATTR = "_policy_action"
 
@@ -53,17 +54,15 @@ def load_bearer_user():
     return user
 
 
-def authorize(action: str, resource_obj=None, context: dict | None = None, *, abort_on_deny=True):
-    """Ask the central engine. Used by the decorator and, for second-step
-    checks inside a request (e.g. P2 when the form asks to publish), by views."""
-    engine = current_app.extensions["policy_engine"]
+def _subject():
     user = get_current_actor()
-    subject = subject_from_user(user) if user else ANONYMOUS
-    resource = resource_from(resource_obj)
-    decision = engine.decide(action, subject, resource, context)
+    return subject_from_user(user) if user else ANONYMOUS
+
+
+def _enforce_decision(subject, decision, resource=None):
     audit(
         "authz.decision",
-        action=action,
+        action=decision.action,
         allowed=decision.allowed,
         policy=decision.policy,
         reason=decision.reason,
@@ -72,11 +71,20 @@ def authorize(action: str, resource_obj=None, context: dict | None = None, *, ab
         roles=",".join(sorted(subject.roles)),
         resource=(f"{resource.kind}" if resource else None),
     )
-    if not decision.allowed and abort_on_deny:
+    if not decision.allowed:
+        if decision.policy == "RESOURCE-NOT-FOUND":
+            abort(404)
         if subject.is_anonymous:
             abort(401)
         abort(403, description=decision.reason if decision.policy == "SYS-FIRST-LOGIN" else None)
     return decision
+
+
+def authorize(action: str, resource_obj=None, context: dict | None = None):
+    engine = current_app.extensions["policy_engine"]
+    subject = _subject()
+    resource = resource_from(resource_obj)
+    return _enforce_decision(subject, engine.decide(action, subject, resource, context), resource)
 
 
 def policy_required(action: str, load=None, context=None):
@@ -86,10 +94,26 @@ def policy_required(action: str, load=None, context=None):
     def decorator(view):
         @wraps(view)
         def wrapper(*args, **kwargs):
-            resource = load(**kwargs) if load else None
-            ctx = context(**kwargs) if context else None
-            authorize(action, resource, ctx)
-            g.authz_resource = resource
+            engine = current_app.extensions["policy_engine"]
+            subject = _subject()
+            denial = engine.precheck(action, subject)
+            if denial is not None:
+                _enforce_decision(subject, denial)
+            try:
+                obj = load(**kwargs) if load else None
+                resource = resource_from(obj)
+                ctx = context(**kwargs) if context else None
+            except NotFound:
+                _enforce_decision(subject, engine.decide(action, subject, resource_missing=True))
+                raise
+            except HTTPException:
+                raise
+            except Exception as exc:
+                reason = f"policy attributes unavailable: {type(exc).__name__}"
+                _enforce_decision(subject, Decision(False, action, "FAIL-CLOSED", reason))
+                raise
+            _enforce_decision(subject, engine.decide(action, subject, resource, ctx), resource)
+            g.authz_resource = obj
             return view(*args, **kwargs)
 
         setattr(wrapper, POLICY_ATTR, action)
@@ -110,9 +134,7 @@ def enforce_every_route(app):
     missing, unknown = [], []
     for rule in app.url_map.iter_rules():
         view = app.view_functions[rule.endpoint]
-        action = getattr(view, POLICY_ATTR, None)
-        if rule.endpoint == "static":
-            continue
+        action = "static.asset" if rule.endpoint == "static" else getattr(view, POLICY_ATTR, None)
         if action is None:
             missing.append(rule.rule)
         elif action not in engine.actions:

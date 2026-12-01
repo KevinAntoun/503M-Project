@@ -3,7 +3,8 @@ import uuid
 
 from conftest import api_token, bearer, checkout, order_id_from, product_id, web_login
 
-from app.models import ROLE_BUYER, ROLE_FINANCE, Product, RoleConflictError, User
+from app.extensions import db
+from app.models import ROLE_BUYER, ROLE_FINANCE, Order, Payment, Product, RoleConflictError, User
 from app.security.authz import POLICY_ATTR
 
 
@@ -24,6 +25,59 @@ def test_anonymous_limited_to_browse_register_login(client):
         assert client.get(path).status_code == 302  # redirected to login (401)
     assert client.get("/api/finance/payments").status_code == 401
     assert client.get("/api/admin/users").status_code == 401
+    assert client.get("/api/openapi.yaml").status_code == 401
+    assert client.get("/api/docs").location == "/login?next=/api/docs"
+
+
+def test_swagger_docs_require_a_staff_web_session(app):
+    buyer = web_login(app, "buyer@marketplace.lb")
+    assert buyer.get("/api/docs").status_code == 403
+
+    admin = web_login(app, "admin@marketplace.lb")
+    for path in ("/api/docs", "/api/openapi.yaml", "/api/docs/init.js", "/api/docs/swagger-ui-bundle.js"):
+        assert admin.get(path).status_code == 200, path
+    assert admin.get("/api/admin/users").status_code == 401
+
+
+def test_catalog_search_can_reach_later_pages(app, client):
+    with app.app_context():
+        seller = User.query.filter_by(email="seller.verified@marketplace.lb").one()
+        db.session.add_all(Product(seller_id=seller.id, name=f"Pagination product {i:02}", price_cents=100,
+                                   stock=1, status="Published") for i in range(1, 52))
+        db.session.commit()
+
+    first = client.get("/api/products", query_string={"q": "Pagination product"})
+    assert len(first.json) == 50
+    next_url = first.headers["Link"].split(">")[0][1:]
+    assert client.get(next_url).json[0]["name"] == "Pagination product 51"
+    first_html = client.get("/", query_string={"q": "Pagination product"})
+    assert 'rel="next"' in first_html.text
+    assert "Pagination product 51" in client.get("/", query_string={
+        "q": "Pagination product", "after": first.json[-1]["id"]
+    }).text
+
+
+def test_finance_can_reach_oldest_payment(app, client):
+    with app.app_context():
+        buyer = User.query.filter_by(email="buyer@marketplace.lb").one()
+        seller = User.query.filter_by(email="seller.verified@marketplace.lb").one()
+        for _ in range(501):
+            charge = "ch_" + uuid.uuid4().hex
+            order = Order(buyer_id=buyer.id, seller_id=seller.id, status="Paid", subtotal_cents=100,
+                          total_cents=100, shipping_address="Sample shipping address", charge_id=charge,
+                          idempotency_key=str(uuid.uuid4()), request_fingerprint="a" * 64)
+            db.session.add(Payment(order=order, charge_id=charge, status="Approved",
+                                   amount_cents=100, currency="USD", signature_valid=True))
+        db.session.commit()
+        oldest = Payment.query.order_by(Payment.id).first().id
+
+    auth = bearer(api_token(app, "finance1@marketplace.lb"))
+    first = client.get("/api/finance/payments", headers=auth)
+    assert len(first.json) == 500
+    next_url = first.headers["Link"].split(">")[0][1:]
+    second = client.get(next_url, headers=auth)
+    assert [row["id"] for row in second.json] == [oldest]
+    assert "Link" not in second.headers
 
 
 def test_buyer_cannot_view_another_buyers_order(app):
@@ -31,6 +85,20 @@ def test_buyer_cannot_view_another_buyers_order(app):
     other = web_login(app, "buyer2@marketplace.lb")
     assert other.get(f"/orders/{oid}").status_code == 403
     assert other.post(f"/orders/{oid}/confirm-delivery").status_code == 403
+
+
+def test_missing_order_gets_an_audited_policy_decision(app, monkeypatch):
+    from app.security import authz
+
+    events = []
+    monkeypatch.setattr(authz, "audit", lambda event, **fields: events.append((event, fields)))
+    buyer = web_login(app, "buyer@marketplace.lb")
+    assert buyer.get(f"/orders/{uuid.uuid4()}").status_code == 403
+    event, decision = events[-1]
+    assert event == "authz.decision"
+    assert decision["action"] == "order.view"
+    assert decision["policy"] == "P1"
+    assert not decision["allowed"]
 
 
 def test_seller_cannot_ship_another_sellers_order(app):
@@ -122,6 +190,7 @@ def _admin_after_first_login(app):
 def test_default_admin_blocked_until_credentials_changed(app):
     c = app.test_client()
     token = api_token(app, "admin@marketplace.lb")
+    assert c.get("/api/me", headers=bearer(token)).status_code == 403
     r = c.get("/api/admin/users", headers=bearer(token))
     assert r.status_code == 403 and "must change" in r.json["error"]
     r = c.post("/api/admin/credentials", headers=bearer(token),
@@ -194,18 +263,24 @@ def test_password_change_logs_out_other_sessions(app):
     assert other_device.get("/orders").status_code == 302
 
 
-def test_openapi_documents_every_endpoint(app):
+def test_openapi_documents_every_endpoint(app, tmp_path):
     import os
     import re
 
     import yaml
+    from conftest import REQ_SECRET, RESP_SECRET
+    from gateway_app import create_app as create_gateway
+
     spec = yaml.safe_load(open(os.path.join(os.path.dirname(__file__), "..", "openapi.yaml"), encoding="utf-8"))
-    for rule in app.url_map.iter_rules():
-        if rule.endpoint == "static":
-            continue
-        path = re.sub(r"<(?:[a-z]+:)?([a-z_]+)>", r"{\1}", rule.rule)
-        for method in rule.methods - {"HEAD", "OPTIONS"}:
-            assert method.lower() in spec["paths"].get(path, {}), f"{method} {path} not in openapi.yaml"
+    gateway = create_gateway({"DB_PATH": str(tmp_path / "docs.db"), "REQUEST_SECRET": REQ_SECRET,
+                              "RESPONSE_SECRET": RESP_SECRET})
+    for service in (app, gateway):
+        for rule in service.url_map.iter_rules():
+            if rule.endpoint == "static":
+                continue
+            path = re.sub(r"<(?:[a-z]+:)?([a-z_]+)>", r"{\1}", rule.rule)
+            for method in rule.methods - {"HEAD", "OPTIONS"}:
+                assert method.lower() in spec["paths"].get(path, {}), f"{method} {path} not in openapi.yaml"
 
 
 def test_suspended_sellers_products_disappear(app):

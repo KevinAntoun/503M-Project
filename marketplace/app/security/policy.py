@@ -193,14 +193,22 @@ class PolicyEngine:
         return None
 
     # --- decision ----------------------------------------------------------
-    def decide(self, action: str, subject: Subject, resource: Resource | None = None,
-               context: dict | None = None) -> Decision:
+    def precheck(self, action: str, subject: Subject) -> Decision | None:
+        """Deny subjects that cannot use the action before reading its resource."""
         try:
-            return self._decide(action, subject, resource, dict(context or {}))
-        except Exception as exc:  # noqa: BLE001 - fail closed on ANY error
+            access = self._access_level(action, subject)
+            return access if isinstance(access, Decision) else None
+        except Exception as exc:
             return Decision(False, action, "FAIL-CLOSED", f"policy evaluation error: {type(exc).__name__}")
 
-    def _decide(self, action, subject, resource, ctx) -> Decision:
+    def decide(self, action: str, subject: Subject, resource: Resource | None = None,
+               context: dict | None = None, *, resource_missing: bool = False) -> Decision:
+        try:
+            return self._decide(action, subject, resource, dict(context or {}), resource_missing)
+        except Exception as exc:
+            return Decision(False, action, "FAIL-CLOSED", f"policy evaluation error: {type(exc).__name__}")
+
+    def _access_level(self, action: str, subject: Subject) -> str | Decision:
         matrix = self.config["matrix"]
         if action not in matrix:
             return Decision(False, action, "DEFAULT-DENY", "unknown action")
@@ -216,10 +224,20 @@ class PolicyEngine:
         best = max(values, key=lambda v: RANK[v]) if values else "X"
         if best == "X":
             return Decision(False, action, "RBAC", f"no role of {sorted(subject.roles)} has {action}")
+        return best
 
+    def _decide(self, action, subject, resource, ctx, resource_missing) -> Decision:
+        access = self._access_level(action, subject)
+        if isinstance(access, Decision):
+            return access
+        if resource_missing:
+            rule = self.config.get("abac", {}).get(action, {})
+            if access == "C" and "P1" in rule.get("policies", []):
+                return Decision(False, action, "P1", "no resource to check ownership against")
+            return Decision(False, action, "RESOURCE-NOT-FOUND", "resource does not exist")
         evaluated: list[str] = []
         ctx["action"] = action
-        if best == "C":
+        if access == "C":
             rule = self.config["abac"][action]
             results = []
             for name in rule["policies"]:

@@ -1,8 +1,5 @@
 # Team member contributions
 
-> Fill in the names. The split below follows the code structure, so each person can point to the files
-> they own. Every member must still be able to explain any part of the code (the interview can ask anyone).
-
 | Member | Area | Main files |
 |---|---|---|
 | Kevin Antoun | Central policy module (RBAC matrix, ABAC P1–P4, SOD1, default deny / deny overrides / fail closed), authorization tests | `app/security/policy.py`, `policy_config.yaml`, `authz.py`, `tests/test_policy_engine.py` |

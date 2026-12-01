@@ -2,20 +2,24 @@
 features (API-only, call them from Swagger UI or Postman), plus login and the
 public catalog. Session cookies are ignored here, so CSRF is not possible."""
 import os
+from importlib.resources import files
 
-from flask import Blueprint, abort, g, jsonify, request, send_from_directory
-from swagger_ui_bundle import swagger_ui_path
+from flask import Blueprint, abort, g, jsonify, request, send_from_directory, url_for
 
 from ..audit import audit
 from ..extensions import db, limiter
-from ..models import ApiToken, Coupon, Payment, User
+from ..models import ApiToken, Coupon, Order, Payment, User
 from ..security.authz import load_bearer_user, policy_required
-from ..security.ratelimit import email_key, failed_login, login_email_limit, login_ip_limit, register_limit
+from ..security.ratelimit import limit_login_email, limit_login_ip, register_limit
 from ..services import accounts, coupons as coupons_svc, products as products_svc
 from ..services.errors import ServiceError
+from ..services.pagination import parse_cursor
 
 api_bp = Blueprint("api", __name__)
-DOCS_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "static", "docs")
+docs_bp = Blueprint("docs", __name__)
+PAYMENT_PAGE_SIZE = 500
+DOCS_DIR = os.path.join(os.path.dirname(__file__), "docs")
+SWAGGER_ASSETS = files("flask_swagger_ui").joinpath("dist")
 OPENAPI_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "openapi.yaml")
 
 
@@ -51,8 +55,8 @@ def api_register():
 
 @api_bp.post("/auth/login")
 @policy_required("auth.login")
-@limiter.limit(login_ip_limit, deduct_when=failed_login)
-@limiter.limit(login_email_limit, key_func=email_key, deduct_when=failed_login)
+@limit_login_ip
+@limit_login_email
 def api_login():
     d = _json_body()
     user = accounts.authenticate(d.get("email"), d.get("password"))
@@ -100,7 +104,12 @@ def api_admin_change_credentials():
 @api_bp.get("/products")
 @policy_required("catalog.browse")
 def api_products():
-    return jsonify([products_svc.product_to_dict(p) for p in products_svc.search_published(request.args.get("q"))])
+    query = request.args.get("q")
+    rows, next_cursor = products_svc.search_published(query, request.args.get("after"))
+    response = jsonify([products_svc.product_to_dict(p) for p in rows])
+    if next_cursor is not None:
+        response.headers["Link"] = f'<{url_for("api.api_products", q=query, after=next_cursor)}>; rel="next"'
+    return response
 
 
 @api_bp.get("/products/<int:product_id>")
@@ -127,12 +136,20 @@ def api_list_coupons():
 @api_bp.get("/finance/payments")
 @policy_required("payment.list")
 def api_list_payments():
-    rows = Payment.query.order_by(Payment.id.desc()).limit(500).all()
-    return jsonify([{
-        "id": p.id, "order_id": p.order.public_id, "charge_id": p.charge_id, "status": p.status,
+    before = parse_cursor(request.args.get("before"))
+    query = db.session.query(Payment, Order.public_id).join(Payment.order)
+    if before is not None:
+        query = query.filter(Payment.id < before)
+    rows = query.order_by(Payment.id.desc()).limit(PAYMENT_PAGE_SIZE + 1).all()
+    page = rows[:PAYMENT_PAGE_SIZE]
+    response = jsonify([{
+        "id": p.id, "order_id": order_id, "charge_id": p.charge_id, "status": p.status,
         "amount": f"{p.amount_cents // 100}.{p.amount_cents % 100:02d}", "currency": p.currency,
         "signature_valid": p.signature_valid, "detail": p.detail, "created_at": p.created_at.isoformat(),
-    } for p in rows])
+    } for p, order_id in page])
+    if len(rows) > PAYMENT_PAGE_SIZE:
+        response.headers["Link"] = f'<{url_for("api.api_list_payments", before=page[-1][0].id)}>; rel="next"'
+    return response
 
 
 # --- Admin ----------------------------------------------------------------------
@@ -170,19 +187,19 @@ def api_reactivate(user_id):
 
 # --- OpenAPI / Swagger UI ---------------------------------------------------------
 
-@api_bp.get("/openapi.yaml")
+@docs_bp.get("/openapi.yaml")
 @policy_required("docs.view")
 def openapi_spec():
     return send_from_directory(os.path.dirname(OPENAPI_PATH), "openapi.yaml", mimetype="application/yaml")
 
 
-@api_bp.get("/docs")
+@docs_bp.get("/docs")
 @policy_required("docs.view")
 def swagger_ui():
     return send_from_directory(DOCS_DIR, "index.html")
 
 
-@api_bp.get("/docs/<path:filename>")
+@docs_bp.get("/docs/<path:filename>")
 @policy_required("docs.view")
 def swagger_assets(filename):
     if filename == "init.js":
@@ -190,4 +207,4 @@ def swagger_assets(filename):
     if filename not in {"swagger-ui.css", "swagger-ui-bundle.js", "swagger-ui-standalone-preset.js",
                         "favicon-32x32.png"}:
         abort(404)
-    return send_from_directory(swagger_ui_path, filename)
+    return send_from_directory(SWAGGER_ASSETS, filename)

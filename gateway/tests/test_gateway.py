@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -59,6 +60,17 @@ def test_idempotent_replay_returns_same_charge(client):
     a = post(client, payload()).json
     b = post(client, payload()).json
     assert a["charge_id"] == b["charge_id"]
+
+
+def test_gateway_instances_share_idempotency(client):
+    other = create_app({key: client.application.config[key]
+                        for key in ("DB_PATH", "REQUEST_SECRET", "RESPONSE_SECRET", "MERCHANT_ID")})
+    with ThreadPoolExecutor() as pool:
+        first = pool.submit(post, client, payload())
+        second = pool.submit(post, other.test_client(), payload())
+        responses = first.result(), second.result()
+    assert all(response.status_code == 200 for response in responses)
+    assert responses[0].json["charge_id"] == responses[1].json["charge_id"]
 
 
 def test_idempotency_key_reuse_with_other_amount_conflicts(client):

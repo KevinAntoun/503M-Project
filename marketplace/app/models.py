@@ -120,6 +120,13 @@ class ApiToken(db.Model):
     expires_at = db.Column(db.DateTime, nullable=False)
 
 
+class WebSession(db.Model):
+    """Server-side record that lets logout revoke an individual browser session."""
+    token_hash = db.Column(db.String(64), primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)
+    expires_at = db.Column(db.DateTime, nullable=False)
+
+
 class Product(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     seller_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)

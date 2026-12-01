@@ -18,7 +18,6 @@ import logging
 import os
 import re
 import sqlite3
-import threading
 import time
 import uuid
 
@@ -29,7 +28,7 @@ import signing
 APPROVE_LABEL = "TEST-APPROVE"
 DECLINE_LABEL = "TEST-DECLINE"
 ALLOWED_CURRENCIES = {"USD"}
-MAX_AMOUNT_CENTS = 100_000_000  # 1,000,000.00 USD
+MAX_AMOUNT_CENTS = 100_000_000  # Must match marketplace's MAX_CHARGE_CENTS.
 IDEMPOTENCY_RE = re.compile(r"^[A-Za-z0-9_\-:]{8,128}$")
 CARD_LABEL_RE = re.compile(r"^[A-Z0-9\-]{1,32}$")
 EXPECTED_FIELDS = {"card_label", "amount", "currency", "idempotency_key", "merchant_id"}
@@ -59,10 +58,12 @@ CREATE TABLE IF NOT EXISTS charges (
 
 
 def create_app(test_config: dict | None = None) -> Flask:
-    app = Flask(__name__)
+    app = Flask(__name__, static_folder=None)
     app.config.update(
         DB_PATH=os.environ.get("GATEWAY_DB_PATH", "/data/gateway.db"),
         MERCHANT_ID=os.environ.get("GATEWAY_MERCHANT_ID", "marketplace-001"),
+        MAX_CONTENT_LENGTH=4096,
+        PROVIDE_AUTOMATIC_OPTIONS=False,
     )
     if test_config:
         app.config.update(test_config)
@@ -70,9 +71,10 @@ def create_app(test_config: dict | None = None) -> Flask:
         app.config["REQUEST_SECRET"] = signing.load_secret("GATEWAY_REQUEST_SECRET")
     if "RESPONSE_SECRET" not in app.config:
         app.config["RESPONSE_SECRET"] = signing.load_secret("GATEWAY_RESPONSE_SECRET")
+    if app.config["REQUEST_SECRET"] == app.config["RESPONSE_SECRET"]:
+        raise RuntimeError("Gateway request and response secrets must differ.")
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    db_lock = threading.Lock()
 
     db_dir = os.path.dirname(app.config["DB_PATH"])
     if db_dir:
@@ -104,13 +106,16 @@ def create_app(test_config: dict | None = None) -> Flask:
     def error(status: int, message: str) -> Response:
         return signed_json({"error": message}, status)
 
+    @app.errorhandler(413)
+    def content_too_large(_err):
+        return error(413, "request body too large")
+
     @app.get("/health")
     def health():
         return {"status": "ok"}
 
     @app.post("/v1/charges")
     def charge():
-        raw = request.get_data(cache=True) or b""
         ts = request.headers.get("X-Timestamp", "")
         received_sig = request.headers.get("X-Signature")
 
@@ -118,6 +123,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         if not signing.timestamp_is_fresh(ts):
             _json_log("gateway.reject", reason="stale_or_missing_timestamp")
             return error(401, "invalid timestamp")
+        raw = request.get_data(cache=True)
         expected_sig = signing.sign_request(app.config["REQUEST_SECRET"], "POST", request.path, raw, ts)
         if not signing.signatures_match(expected_sig, received_sig):
             _json_log("gateway.reject", reason="bad_signature")
@@ -133,11 +139,11 @@ def create_app(test_config: dict | None = None) -> Flask:
         amount = data["amount"]
         if not isinstance(amount, int) or isinstance(amount, bool) or amount < 0 or amount > MAX_AMOUNT_CENTS:
             return error(400, "amount must be a non-negative integer number of cents")
-        if data["currency"] not in ALLOWED_CURRENCIES:
+        if not isinstance(data["currency"], str) or data["currency"] not in ALLOWED_CURRENCIES:
             return error(400, "unsupported currency")
-        if not isinstance(data["idempotency_key"], str) or not IDEMPOTENCY_RE.match(data["idempotency_key"]):
+        if not isinstance(data["idempotency_key"], str) or not IDEMPOTENCY_RE.fullmatch(data["idempotency_key"]):
             return error(400, "invalid idempotency key")
-        if not isinstance(data["card_label"], str) or not CARD_LABEL_RE.match(data["card_label"]):
+        if not isinstance(data["card_label"], str) or not CARD_LABEL_RE.fullmatch(data["card_label"]):
             return error(400, "invalid card label")
         if data["merchant_id"] != app.config["MERCHANT_ID"]:
             return error(403, "unknown merchant")
@@ -148,8 +154,9 @@ def create_app(test_config: dict | None = None) -> Flask:
             ).encode()
         ).hexdigest()
 
-        with db_lock:
-            db = get_db()
+        db = get_db()
+        with db:
+            db.execute("BEGIN IMMEDIATE")
             # 3. Idempotency: same key -> same answer, never a second charge.
             row = db.execute(
                 "SELECT * FROM charges WHERE idempotency_key = ?", (data["idempotency_key"],)
@@ -187,7 +194,6 @@ def create_app(test_config: dict | None = None) -> Flask:
                     json.dumps(payload, sort_keys=True),
                 ),
             )
-            db.commit()
         _json_log("gateway.charge", charge_id=charge_id, status=status, amount=amount, currency=data["currency"])
         return signed_json(payload)
 

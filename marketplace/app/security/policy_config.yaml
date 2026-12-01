@@ -19,7 +19,7 @@ roles: [anonymous, buyer, seller, finance, admin]
 matrix:
   # --- Public (visitors may only browse/search Published products, register, log in)
   catalog.browse:            {anonymous: OK, buyer: OK, seller: OK, finance: OK, admin: OK}
-  docs.view:                 {anonymous: OK, buyer: OK, seller: OK, finance: OK, admin: OK}
+  docs.view:                 {anonymous: X,  buyer: X,  seller: X,  finance: OK, admin: OK}
   static.asset:              {anonymous: OK, buyer: OK, seller: OK, finance: OK, admin: OK}
   auth.register:             {anonymous: OK, buyer: X,  seller: X,  finance: X,  admin: X}
   auth.login:                {anonymous: OK, buyer: OK, seller: OK, finance: OK, admin: OK}
@@ -91,7 +91,6 @@ first_login_allowed:
   - admin.change_credentials
   - auth.logout
   - auth.login
-  - account.view_self
   - docs.view
   - static.asset
 

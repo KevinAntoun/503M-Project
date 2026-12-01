@@ -12,7 +12,7 @@ from flask import current_app
 from ..audit import audit
 from ..extensions import db
 from ..models import (ROLE_BUYER, ROLE_SELLER, SELLER_UNVERIFIED, SELLER_VERIFIED, ApiToken, SellerProfile, User,
-                      utcnow)
+                      WebSession, utcnow)
 from .errors import ServiceError
 
 ph = PasswordHasher()  # Argon2id with library defaults (memory-hard)
@@ -72,21 +72,20 @@ def authenticate(email, password) -> User:
         email = None
     user = User.query.filter_by(email=email).first() if email else None
     now = utcnow()
+    candidate = password if isinstance(password, str) and len(password) <= 128 else ""
+    locked = user is not None and user.locked_until is not None and user.locked_until > now
 
-    if user is None:
+    if user is None or locked:
         try:
-            ph.verify(_DUMMY_HASH, str(password))  # spend the same time as a real check
+            ph.verify(_DUMMY_HASH, candidate)
         except (VerificationError, InvalidHashError):
             pass
-        audit("auth.login.failure", reason="unknown_user")
+        audit("auth.login.failure", user_id=user.id if locked else None,
+              reason="locked" if locked else "unknown_user")
         raise ServiceError(GENERIC_LOGIN_ERROR, 401)
 
-    if user.locked_until and user.locked_until > now:
-        audit("auth.login.failure", user_id=user.id, reason="locked")
-        raise ServiceError("Too many failed attempts. Try again in a few minutes.", 429)
-
     try:
-        ph.verify(user.password_hash, str(password))
+        ph.verify(user.password_hash, candidate)
         ok = True
     except (VerifyMismatchError, VerificationError, InvalidHashError):
         ok = False
@@ -109,7 +108,8 @@ def authenticate(email, password) -> User:
         user.password_hash = hash_password(password)
     user.failed_logins = 0
     user.locked_until = None
-    db.session.commit()
+    # The caller commits with session issuance so credential changes cannot
+    # occur between password verification and issuing a new session.
     audit("auth.login.success", user_id=user.id, roles=",".join(sorted(user.roles)))
     return user
 
@@ -127,10 +127,38 @@ def issue_api_token(user: User) -> tuple[str, ApiToken]:
     return raw, token
 
 
+def find_web_session(raw: str | None) -> WebSession | None:
+    if not isinstance(raw, str) or len(raw) != 43:
+        return None
+    return db.session.get(WebSession, hashlib.sha256(raw.encode()).hexdigest())
+
+
+def issue_web_session(user: User, previous: str | None) -> str:
+    old = find_web_session(previous)
+    if old is not None:
+        db.session.delete(old)
+        db.session.flush()
+    now = utcnow()
+    WebSession.query.filter(WebSession.user_id == user.id, WebSession.expires_at <= now).delete()
+    raw = secrets.token_urlsafe(32)
+    db.session.add(WebSession(token_hash=hashlib.sha256(raw.encode()).hexdigest(), user_id=user.id,
+                             expires_at=now + current_app.permanent_session_lifetime))
+    db.session.commit()
+    return raw
+
+
+def revoke_web_session(raw: str | None):
+    existing = find_web_session(raw)
+    if existing is not None:
+        db.session.delete(existing)
+        db.session.commit()
+
+
 def revoke_all_sessions(user: User):
-    """Bumping session_version kills every cookie session; tokens are deleted."""
+    """Invalidate every browser session and API token for the user."""
     user.session_version += 1
     ApiToken.query.filter_by(user_id=user.id).delete()
+    WebSession.query.filter_by(user_id=user.id).delete()
 
 
 def change_password(user: User, current_password, new_password):
@@ -144,7 +172,6 @@ def change_password(user: User, current_password, new_password):
         raise ServiceError("New password must be different.")
     user.password_hash = hash_password(new_password)
     revoke_all_sessions(user)  # log out every other device
-    db.session.commit()
     audit("account.password_changed", user_id=user.id)
 
 
@@ -166,7 +193,6 @@ def admin_change_default_credentials(user: User, current_password, new_email, ne
     user.password_hash = hash_password(new_password)
     user.must_change_credentials = False
     revoke_all_sessions(user)
-    db.session.commit()
     audit("admin.change_default_credentials", user_id=user.id)
 
 

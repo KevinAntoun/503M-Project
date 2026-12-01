@@ -22,5 +22,8 @@
   <button type="submit">Confirm delivery</button>
 </form>
 {% endif %}
-{% if request.args.get('clear_cart') %}<span id="clear-cart"></span>{% endif %}
+{% if order.status == 'Failed' %}
+<p><a href="{{ url_for('web.checkout_page') }}">Return to checkout</a></p>
+{% endif %}
+{% if paid_items %}<span id="clear-cart" hidden data-items='{{ paid_items|tojson }}'></span>{% endif %}
 {% endblock %}

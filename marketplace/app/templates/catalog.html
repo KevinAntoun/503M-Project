@@ -17,4 +17,10 @@
   <p>No products found.</p>
   {% endfor %}
 </div>
+{% if after or next_cursor %}
+<nav aria-label="Catalog pages">
+  {% if after %}<a href="{{ url_for('web.catalog', q=q) }}">First page</a>{% endif %}
+  {% if next_cursor %}<a href="{{ url_for('web.catalog', q=q, after=next_cursor) }}" rel="next">Next page</a>{% endif %}
+</nav>
+{% endif %}
 {% endblock %}

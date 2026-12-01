@@ -17,15 +17,18 @@ The timestamp is checked against a short window to block old replays.
 import hashlib
 import hmac
 import os
+import re
 import time
 
 MAX_CLOCK_SKEW_SECONDS = 300
+TIMESTAMP_RE = re.compile(r"[0-9]{1,12}")
+SIGNATURE_RE = re.compile(r"[a-f0-9]{64}")
 
 
 def load_secret(name: str) -> bytes:
     """Read a secret from NAME or from the file pointed to by NAME_FILE."""
     file_path = os.environ.get(f"{name}_FILE")
-    if file_path and os.path.exists(file_path):
+    if file_path:
         with open(file_path, "r", encoding="utf-8") as fh:
             value = fh.read().strip()
     else:
@@ -50,17 +53,15 @@ def sign_response(secret: bytes, body: bytes, timestamp: str) -> str:
 
 
 def timestamp_is_fresh(timestamp: str, now: float | None = None) -> bool:
-    try:
-        ts = int(timestamp)
-    except (TypeError, ValueError):
+    if not isinstance(timestamp, str) or not TIMESTAMP_RE.fullmatch(timestamp):
         return False
     now = time.time() if now is None else now
-    return abs(now - ts) <= MAX_CLOCK_SKEW_SECONDS
+    return abs(now - int(timestamp)) <= MAX_CLOCK_SKEW_SECONDS
 
 
 def signatures_match(expected: str, received: str | None) -> bool:
     # compare_digest takes the same time whatever the input, so an attacker
     # cannot guess the signature byte by byte from response timing.
-    if not received:
+    if not isinstance(received, str) or not SIGNATURE_RE.fullmatch(received):
         return False
     return hmac.compare_digest(expected, received)

@@ -30,11 +30,12 @@ from ..audit import audit
 from ..extensions import db
 from ..models import (ORDER_FAILED, ORDER_PAID, PRODUCT_PUBLISHED, Coupon, CouponRedemption, Order, OrderItem,
                       Payment, Product, User, utcnow)
+from ..money import format_cents
 from .coupons import discount_for, find_usable_coupon, normalize_code
 from .errors import ServiceError
+from .products import MAX_STOCK
 
 MAX_LINES = 20
-MAX_QTY_PER_LINE = 1000
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 CARD_RE = re.compile(r"^[A-Z0-9\-]{1,32}$")
 CURRENCY = "USD"
@@ -93,6 +94,11 @@ class Quote:
             "currency": CURRENCY,
         }
 
+    def fingerprint(self) -> str:
+        snapshot = self.to_dict()
+        snapshot["lines"].sort(key=lambda line: line["product_id"])
+        return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+
 
 # --- input parsing -----------------------------------------------------------
 
@@ -119,7 +125,7 @@ def parse_items(product_ids: list, quantities: list) -> list[tuple[int, int]]:
     items, seen = [], set()
     for pid_raw, qty_raw in zip(product_ids, quantities):
         pid = _positive_int(pid_raw, "Product ID", 2_000_000_000)
-        qty = _positive_int(qty_raw, "Quantity", MAX_QTY_PER_LINE)
+        qty = _positive_int(qty_raw, "Quantity", MAX_STOCK)
         if pid in seen:
             raise ServiceError("Each product may appear only once in the cart.")
         seen.add(pid)
@@ -137,10 +143,14 @@ def parse_checkout_request(product_ids, quantities, shipping_address, coupon_cod
         raise ServiceError("Shipping address must be 5 to 300 characters.")
     if not isinstance(card_label, str) or not CARD_RE.match(card_label.strip()):
         raise ServiceError("Card label is invalid. Use TEST-APPROVE or TEST-DECLINE.")
-    if not isinstance(idempotency_key, str) or not UUID_RE.match(idempotency_key.strip()):
-        raise ServiceError("Missing or invalid idempotency key. Reload the checkout page.")
     return CheckoutRequest(items=items, shipping_address=address, coupon_code=normalize_code(coupon_code),
-                           card_label=card_label.strip(), idempotency_key=idempotency_key.strip().lower())
+                           card_label=card_label.strip(), idempotency_key=parse_idempotency_key(idempotency_key))
+
+
+def parse_idempotency_key(raw: str | None) -> str:
+    if not isinstance(raw, str) or not UUID_RE.fullmatch(raw.strip()):
+        raise ServiceError("Missing or invalid idempotency key. Reload the checkout page.")
+    return raw.strip().lower()
 
 
 def load_products_for_policy(product_ids: list) -> list[Product]:
@@ -181,6 +191,8 @@ def build_quote(buyer: User, items: list[tuple[int, int]], coupon_code: str | No
     total = subtotal - discount
     if subtotal <= 0 or total < 0:
         raise ServiceError("Invalid order total.")
+    if total > gateway_client.MAX_CHARGE_CENTS:
+        raise ServiceError(f"The total exceeds the payment limit of {format_cents(gateway_client.MAX_CHARGE_CENTS)}.")
     return Quote(lines=lines, seller_id=sellers.pop(), subtotal_cents=subtotal, discount_cents=discount,
                  total_cents=total, coupon=coupon)
 
@@ -209,7 +221,7 @@ def _charge_id_already_used(charge_id: str) -> bool:
             or Payment.query.filter_by(charge_id=charge_id).first() is not None)
 
 
-def checkout(buyer: User, req: CheckoutRequest) -> tuple[Order, bool]:
+def checkout(buyer: User, req: CheckoutRequest, quoted_fingerprint: str | None = None) -> tuple[Order, bool]:
     """Returns (order, replayed). replayed=True when the idempotency key was
     already used for the very same request (no second charge)."""
     existing = Order.query.filter_by(buyer_id=buyer.id, idempotency_key=req.idempotency_key).first()
@@ -221,6 +233,8 @@ def checkout(buyer: User, req: CheckoutRequest) -> tuple[Order, bool]:
         return existing, True
 
     quote = build_quote(buyer, req.items, req.coupon_code)
+    if quoted_fingerprint is not None and quote.fingerprint() != quoted_fingerprint:
+        raise ServiceError("Your cart or prices changed. Check the updated total before paying.", 409)
     now = utcnow()
 
     savepoint = db.session.begin_nested()
@@ -231,12 +245,12 @@ def checkout(buyer: User, req: CheckoutRequest) -> tuple[Order, bool]:
             res = db.session.execute(
                 update(Product)
                 .where(Product.id == ln.product.id, Product.stock >= ln.quantity,
-                       Product.status == PRODUCT_PUBLISHED)
+                       Product.status == PRODUCT_PUBLISHED, Product.updated_at == ln.product.updated_at)
                 .values(stock=Product.stock - ln.quantity)
                 .execution_options(synchronize_session=False)
             )
             if res.rowcount != 1:
-                raise ServiceError(f"'{ln.product.name}' just went out of stock.", 409)
+                raise ServiceError(f"'{ln.product.name}' changed during checkout. Check your cart again.", 409)
         if quote.coupon is not None:
             res = db.session.execute(
                 update(Coupon)
@@ -263,7 +277,7 @@ def checkout(buyer: User, req: CheckoutRequest) -> tuple[Order, bool]:
     gateway_key = f"mkt-{buyer.id}-{req.idempotency_key}"
     result = gateway_client.charge(req.card_label, quote.total_cents, CURRENCY, gateway_key)
 
-    if result.approved and _charge_id_already_used(result.charge_id):
+    if result.charge_id is not None and _charge_id_already_used(result.charge_id):
         audit("security.alert", kind="charge_id_reuse", buyer_id=buyer.id, charge_id=result.charge_id)
         result = gateway_client.ChargeResult(False, True, None, "Rejected", "charge id already used")
 
@@ -297,6 +311,6 @@ def checkout(buyer: User, req: CheckoutRequest) -> tuple[Order, bool]:
     audit("payment.charge", order=order.public_id, status=result.status, amount_cents=quote.total_cents,
           currency=CURRENCY, charge_id=order.charge_id, verified=result.verified, detail=result.detail)
     audit("order.state_change", order=order.public_id, from_state="Checkout", to_state=order.status,
-          trigger="gateway.approved" if result.approved else "gateway.declined", buyer_id=buyer.id)
+          trigger=f"gateway.{result.status.lower()}", buyer_id=buyer.id)
     current_app.logger.debug("checkout finished %s", order.public_id)
     return order, False

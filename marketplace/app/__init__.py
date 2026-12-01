@@ -1,5 +1,5 @@
 """Application factory for the Multi-Vendor Marketplace."""
-from flask import Flask, jsonify, redirect, render_template, request, url_for
+from flask import Flask, jsonify, redirect, render_template, request, session, url_for
 from flask_limiter.errors import RateLimitExceeded
 from flask_wtf.csrf import CSRFError
 from werkzeug.exceptions import HTTPException
@@ -22,6 +22,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         if test_config:
             app.config.update(test_config)
 
+    app.config["PROVIDE_AUTOMATIC_OPTIONS"] = False
     init_audit_logging(app)
     db.init_app(app)
     csrf.init_app(app)
@@ -33,13 +34,17 @@ def create_app(test_config: dict | None = None) -> Flask:
     # Central policy engine; config is validated here (bad config -> no start).
     app.extensions["policy_engine"] = PolicyEngine(app.config.get("POLICY_CONFIG_PATH"))
 
-    from .models import User
+    from .models import User, utcnow
+    from .services.accounts import find_web_session
 
     @login_manager.user_loader
     def load_user(raw_id):
         try:
             user_id, version = (int(x) for x in str(raw_id).split(":"))
         except ValueError:
+            return None
+        web_session = find_web_session(session.get("web_session"))
+        if web_session is None or web_session.user_id != user_id or web_session.expires_at <= utcnow():
             return None
         user = db.session.get(User, user_id)
         # Suspended users and old sessions (password changed) are rejected on
@@ -48,11 +53,12 @@ def create_app(test_config: dict | None = None) -> Flask:
             return None
         return user
 
-    from .api.routes import api_bp
+    from .api.routes import api_bp, docs_bp
     from .web.routes import web_bp
 
     app.register_blueprint(web_bp)
     app.register_blueprint(api_bp, url_prefix="/api")
+    app.register_blueprint(docs_bp, url_prefix="/api")
     csrf.exempt(api_bp)  # API accepts Bearer tokens only, never cookies
 
     app.jinja_env.filters["money"] = format_cents
@@ -115,6 +121,8 @@ def _register_error_handlers(app):
 
     @app.errorhandler(HTTPException)
     def http_error(err: HTTPException):
+        if err.code == 401 and request.endpoint == "docs.swagger_ui":
+            return redirect(url_for("web.login", next=request.path))
         if err.code == 401 and not _wants_json():
             return redirect(url_for("web.login", next=request.path if request.method == "GET" else None))
         messages = {401: "Authentication required.", 403: "You are not allowed to do this.",

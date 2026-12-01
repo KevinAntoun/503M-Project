@@ -15,11 +15,15 @@ docker compose up --build
 ```
 
 * Marketplace: <http://localhost:5000>
-* Swagger UI (every endpoint): <http://localhost:5000/api/docs>
+* Swagger UI (every endpoint): <http://localhost:5000/api/docs>, available after staff web login
 * Logs: `docker compose logs -f marketplace` or `docker compose exec marketplace tail -f /data/logs/audit.log`
 
 On first start, a one-shot `secrets-init` container creates random secrets (Flask key + the two gateway HMAC
 keys) on a private volume. The seed script runs automatically. Nothing secret is stored in the repository.
+
+Compose binds to loopback for the local demo. For an alternate deployment, configure
+`MARKETPLACE_BIND_HOST` and `MARKETPLACE_TRUSTED_HOSTS` explicitly and complete staff credential setup
+before making the instance reachable. When serving over HTTPS, also set `MARKETPLACE_COOKIE_SECURE=1`.
 
 Reset to a clean state: `docker compose down -v` then `docker compose up --build`.
 
@@ -66,19 +70,22 @@ Test cards: `TEST-APPROVE` (approved) and `TEST-DECLINE` (declined).
 **Buyer / Seller (web):** open <http://localhost:5000>, log in, add products to the cart, check out.
 Sellers use *My products* and *Sales*. A buyer becomes a seller with *Become a seller*.
 
-**Admin / Finance (API):** open Swagger UI, call `POST /api/auth/login`, copy `token`, click **Authorize**.
+**Admin / Finance (API):** open Swagger UI and sign in with the staff web account to load the docs.
+In Swagger, call `POST /api/auth/login`, copy `token`, and click **Authorize**. Other API clients can
+call the login endpoint directly.
 
 * First admin login: `POST /api/admin/credentials` with `current_password`, `new_email`, `new_password`.
 * Verify a seller: `GET /api/admin/users?seller_status=Unverified`, then `POST /api/admin/sellers/{id}/verify`.
 * Suspend / reactivate: `POST /api/admin/users/{id}/suspend` and `/reactivate`.
 * Coupons: `POST /api/finance/coupons`, `GET /api/finance/coupons`. Payments: `GET /api/finance/payments`.
+  Follow the `Link` header with `rel="next"` to retrieve older payments.
 
 ## Tests
 
 ```bash
 pip install -r marketplace/requirements.txt
-cd marketplace && python -m pytest -q      # 86 tests: policy engine + business logic + attacks
-cd ../gateway && python -m pytest -q       # 11 tests: signatures, idempotency, validation
+cd marketplace && python -m pytest -q      # policy engine, business logic, and web security
+cd ../gateway && python -m pytest -q       # signatures, idempotency, and validation
 ```
 
 Live attack session against a running system (registers fresh users, safe to repeat):

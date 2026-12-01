@@ -1,14 +1,16 @@
 import re
 
-from sqlalchemy import or_
+from sqlalchemy import or_, update
 
 from ..audit import audit
 from ..extensions import db
 from ..models import PRODUCT_DRAFT, PRODUCT_PUBLISHED, Product, User
 from ..money import MoneyError, parse_amount_to_cents
 from .errors import ServiceError
+from .pagination import parse_cursor
 
 MAX_STOCK = 100_000
+CATALOG_PAGE_SIZE = 50
 NAME_RE = re.compile(r"^[^\x00-\x1f]{2,120}$")
 
 
@@ -50,9 +52,19 @@ def create_product(seller, name, description, price, stock, status) -> Product:
     return product
 
 
-def update_product(product: Product, name, description, price, stock) -> Product:
-    product.name, product.description, product.price_cents, product.stock = _validate_fields(
-        name, description, price, stock)
+def update_product(product: Product, name, description, price, stock, revision) -> Product:
+    stale = "This product changed while you were editing it. Reload it before saving."
+    if revision != product.updated_at.isoformat():
+        raise ServiceError(stale, 409)
+    name, description, price_cents, stock = _validate_fields(name, description, price, stock)
+    result = db.session.execute(
+        update(Product)
+        .where(Product.id == product.id, Product.updated_at == product.updated_at)
+        .values(name=name, description=description, price_cents=price_cents, stock=stock)
+    )
+    if result.rowcount != 1:
+        db.session.rollback()
+        raise ServiceError(stale, 409)
     db.session.commit()
     audit("product.updated", product_id=product.id, seller_id=product.seller_id)
     return product
@@ -65,17 +77,22 @@ def set_status(product: Product, status: str) -> Product:
     return product
 
 
-def search_published(query: str | None, limit: int = 50):
+def search_published(query: str | None, after: str | None = None) -> tuple[list[Product], int | None]:
     # Only Published products of active (not suspended) sellers are public.
     q = Product.query.join(User, Product.seller_id == User.id).filter(
         Product.status == PRODUCT_PUBLISHED, User.status == "active")
+    cursor = parse_cursor(after)
+    if cursor is not None:
+        q = q.filter(Product.id > cursor)
     if query:
         term = query.strip()[:80]
         # ORM parameters -> no SQL injection. Escape LIKE wildcards too.
         escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         pattern = f"%{escaped}%"
         q = q.filter(or_(Product.name.ilike(pattern, escape="\\"), Product.description.ilike(pattern, escape="\\")))
-    return q.order_by(Product.id).limit(limit).all()
+    rows = q.order_by(Product.id).limit(CATALOG_PAGE_SIZE + 1).all()
+    page = rows[:CATALOG_PAGE_SIZE]
+    return page, page[-1].id if len(rows) > CATALOG_PAGE_SIZE else None
 
 
 def get_published_or_404(product_id: int) -> Product:

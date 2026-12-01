@@ -22,7 +22,11 @@ from flask import current_app
 
 CHARGE_PATH = "/v1/charges"
 CHARGE_ID_RE = re.compile(r"^ch_[a-f0-9]{32}$")
+SIGNATURE_RE = re.compile(r"[a-f0-9]{64}")
+TIMESTAMP_RE = re.compile(r"[0-9]{1,12}")
 MAX_CLOCK_SKEW_SECONDS = 300
+# Must match the gateway's per-charge limit.
+MAX_CHARGE_CENTS = 100_000_000
 
 
 @dataclass
@@ -39,7 +43,7 @@ def _sha(body: bytes) -> str:
 
 
 def _default_transport(url: str, body: bytes, headers: dict):
-    resp = requests.post(url, data=body, headers=headers, timeout=10)
+    resp = requests.post(url, data=body, headers=headers, timeout=10, allow_redirects=False)
     return resp.status_code, resp.content, dict(resp.headers)
 
 
@@ -71,21 +75,24 @@ def verify_response(status_code: int, resp_body: bytes, resp_headers: dict, sent
     headers = {k.lower(): v for k, v in resp_headers.items()}
     ts = headers.get("x-gateway-timestamp", "")
     received = headers.get("x-gateway-signature", "")
+    if not isinstance(ts, str) or not TIMESTAMP_RE.fullmatch(ts):
+        return ChargeResult(False, False, None, "Rejected", "bad gateway timestamp")
+    if not isinstance(received, str) or not SIGNATURE_RE.fullmatch(received):
+        return ChargeResult(False, False, None, "Rejected", "invalid gateway signature")
     expected = hmac.new(cfg["GATEWAY_RESPONSE_SECRET"], f"{ts}.{_sha(resp_body)}".encode(),
                         hashlib.sha256).hexdigest()
-    if not received or not hmac.compare_digest(expected, received):
+    if not hmac.compare_digest(expected, received):
         return ChargeResult(False, False, None, "Rejected", "invalid gateway signature")
-    try:
-        if abs(time.time() - int(ts)) > MAX_CLOCK_SKEW_SECONDS:
-            return ChargeResult(False, False, None, "Rejected", "stale gateway response")
-    except ValueError:
-        return ChargeResult(False, False, None, "Rejected", "bad gateway timestamp")
+    if abs(time.time() - int(ts)) > MAX_CLOCK_SKEW_SECONDS:
+        return ChargeResult(False, False, None, "Rejected", "stale gateway response")
     if status_code != 200:
         return ChargeResult(False, True, None, "Rejected", f"gateway error {status_code}")
     try:
         data = json.loads(resp_body)
     except ValueError:
         return ChargeResult(False, True, None, "Rejected", "gateway response not JSON")
+    if not isinstance(data, dict):
+        return ChargeResult(False, True, None, "Rejected", "gateway response must be an object")
 
     amount = data.get("amount")
     checks = [
@@ -94,7 +101,7 @@ def verify_response(status_code: int, resp_body: bytes, resp_headers: dict, sent
         (isinstance(amount, int) and not isinstance(amount, bool) and amount == sent["amount"], "amount mismatch"),
         (data.get("currency") == sent["currency"], "currency mismatch"),
         (data.get("status") in ("Approved", "Declined"), "unknown status"),
-        (isinstance(data.get("charge_id"), str) and CHARGE_ID_RE.match(data["charge_id"]), "bad charge id"),
+        (isinstance(data.get("charge_id"), str) and CHARGE_ID_RE.fullmatch(data["charge_id"]), "bad charge id"),
     ]
     for ok, reason in checks:
         if not ok:
